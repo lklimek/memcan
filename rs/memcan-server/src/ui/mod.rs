@@ -743,6 +743,29 @@ pub(crate) mod tests {
         assert!(cookie.contains("Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=300"));
     }
 
+    #[tokio::test(start_paused = true)]
+    async fn webui_oauth_pending_limit_preserves_the_return_path_without_issuing_a_cookie() {
+        let (app, _) = app();
+        for _ in 0..256 {
+            let response = app
+                .clone()
+                .oneshot(get("/ui/auth/github/login"))
+                .await
+                .unwrap();
+            assert!(set_cookie(&response).starts_with("__Host-memcan_ui_oauth="));
+        }
+        let response = app
+            .oneshot(get("/ui/auth/github/login?returnTo=%2Fui%2Ftasks%2Fabc"))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            format!("{ORIGIN}/ui/login?login_error=login_busy&returnTo=%2Fui%2Ftasks%2Fabc")
+        );
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+    }
+
     struct OAuthStart {
         state: String,
         cookie: String,
@@ -1114,22 +1137,27 @@ pub(crate) mod tests {
                 .unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host}");
         }
-        let response = app
-            .oneshot(get_with(
-                "/ui/auth/github/login?returnTo=%2Fui%2Ftasks%2Fabc",
-                &[
-                    ("host", "agentic.lan:8190"),
-                    ("sec-fetch-site", "same-origin"),
-                ],
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FOUND);
-        assert_eq!(
-            response.headers()[header::LOCATION],
-            format!("{ORIGIN}/ui/login?returnTo=%2Fui%2Ftasks%2Fabc")
-        );
-        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        let login = "/ui/auth/github/login?returnTo=%2Fui%2Ftasks%2Fabc";
+        for site in ["same-origin", "none", "cross-site"] {
+            let response = app
+                .clone()
+                .oneshot(get_with(
+                    login,
+                    &[("host", "agentic.lan:8190"), ("sec-fetch-site", site)],
+                ))
+                .await
+                .unwrap();
+            assert!(response.headers().get(header::SET_COOKIE).is_none());
+            if site == "cross-site" {
+                assert_eq!(response.status(), StatusCode::FORBIDDEN);
+            } else {
+                assert_eq!(response.status(), StatusCode::FOUND);
+                assert_eq!(
+                    response.headers()[header::LOCATION],
+                    format!("{ORIGIN}/ui/login?returnTo=%2Fui%2Ftasks%2Fabc")
+                );
+            }
+        }
     }
 
     #[tokio::test]
