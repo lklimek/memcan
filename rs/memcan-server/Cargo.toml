@@ -36,8 +36,10 @@ thiserror = { workspace = true }
 sha2 = { workspace = true }
 regex = { workspace = true }
 dirs = { workspace = true }
+reqwest = { workspace = true, features = ["form"] }
 
 [dev-dependencies]
+mockito = { workspace = true }
 async-trait = { workspace = true }
 futures = { workspace = true }
 serial_test = { workspace = true }

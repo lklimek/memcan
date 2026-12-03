@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { createAuth, sessionAuth } from '../static/auth.js';
+import { createAuth, githubSignInUrl, sessionAuth } from '../static/auth.js';
 import { McpError } from '../static/mcp.js';
 
 function json(body, status = 200, headers = {}) {
@@ -34,44 +34,21 @@ test('session bootstrap is a same-origin GET that never sends credentials of its
 });
 
 test('an authenticated bootstrap must carry a CSRF token', async () => {
-  const ok = recorder(() => json({ authenticated: true, username: 'u', role: 'viewer', method: 'basic', csrfToken: 't' }));
-  assert.equal((await ok.auth.session()).method, 'basic');
+  const ok = recorder(() => json({ authenticated: true, username: 'u', role: 'viewer', csrfToken: 't' }));
+  assert.equal((await ok.auth.session()).username, 'u');
   const bad = recorder(() => json({ authenticated: true }));
   await assert.rejects(bad.auth.session(), (e) => e instanceof McpError && e.category === 'protocol');
   const garbage = recorder(() => new Response('<html>', { headers: { 'content-type': 'text/html' } }));
   await assert.rejects(garbage.auth.session(), (e) => e.category === 'protocol');
 });
 
-test('login posts JSON credentials without a CSRF token or Authorization header', async () => {
-  const { calls, auth } = recorder(() => json({ authenticated: true, csrfToken: 't' }));
-  await auth.login('viewer', 'pa:ss');
-  const [call] = calls;
-  assert.equal(call.url, '/ui/auth/login');
-  assert.equal(call.init.method, 'POST');
-  assert.equal(call.headers.get('content-type'), 'application/json');
-  assert.equal(call.headers.get('authorization'), null);
-  assert.equal(call.headers.get('x-csrf-token'), null);
-  assert.deepEqual(JSON.parse(call.init.body), { username: 'viewer', password: 'pa:ss' });
-});
-
-test('login failures are generic, throttled or unavailable', async () => {
-  const invalid = recorder(() => json({ error: 'invalid_credentials', message: 'Invalid username or password.' }, 401));
-  await assert.rejects(invalid.auth.login('a', 'b'), (e) => e.category === 'auth' && e.message === 'Invalid username or password.');
-
-  const throttled = recorder(() => json({ error: 'throttled', retryAfter: 42 }, 429, { 'retry-after': '42' }));
-  await assert.rejects(throttled.auth.login('a', 'b'), (e) => e.category === 'throttled' && e.retryAfter === 42);
-
-  const headerOnly = recorder(() => new Response('', { status: 429, headers: { 'retry-after': '7' } }));
-  await assert.rejects(headerOnly.auth.login('a', 'b'), (e) => e.category === 'throttled' && e.retryAfter === 7);
-
-  const origin = recorder(() => json({ error: 'cross_origin' }, 403));
-  await assert.rejects(origin.auth.login('a', 'b'), (e) => e.category === 'forbidden');
-
-  const host = recorder(() => json({ error: 'host_not_allowed' }, 403));
-  await assert.rejects(host.auth.login('a', 'b'), (e) => e.category === 'auth' && /host name/.test(e.message));
-
-  const down = createAuth({ fetch: async () => { throw new TypeError('offline'); } });
-  await assert.rejects(down.login('a', 'b'), (e) => e.category === 'unavailable');
+test('GitHub sign-in is a browser navigation that carries the task route', () => {
+  const target = '/ui/tasks/abc?project=memcan';
+  assert.equal(githubSignInUrl(null), '/ui/auth/github/login');
+  const login = new URL(githubSignInUrl(target), 'https://memcan.example');
+  assert.equal(login.pathname, '/ui/auth/github/login');
+  assert.equal(login.searchParams.get('returnTo'), target);
+  assert.equal(githubSignInUrl('//example.com'), '/ui/auth/github/login');
 });
 
 test('logout and activity send the CSRF token; an expired session reads as sign-in required', async () => {
@@ -108,11 +85,4 @@ test('a throttled or unreachable session bootstrap is retried, honouring Retry-A
   const long = recorder(() => new Response('', { status: 429, headers: { 'retry-after': '600' } }));
   await assert.rejects(long.auth.session(), (e) => e.category === 'throttled' && e.retryAfter === 600);
   assert.deepEqual(long.delays, [], 'never waits beyond 30 s');
-});
-
-test('login is never retried automatically', async () => {
-  const { calls, delays, auth } = recorder(() => new Response('', { status: 429, headers: { 'retry-after': '1' } }));
-  await assert.rejects(auth.login('a', 'b'), (e) => e.category === 'throttled');
-  assert.equal(calls.length, 1);
-  assert.deepEqual(delays, []);
 });

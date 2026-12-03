@@ -122,6 +122,8 @@ test('serialize always writes explicit status mode', () => {
 test('safeReturnTo accepts only known same-origin /ui routes', () => {
   assert.equal(safeReturnTo('/ui/tasks/abc?project=x'), '/ui/tasks/abc?project=x');
   assert.equal(safeReturnTo('/ui/dashboard'), '/ui/dashboard');
+  assert.equal(safeReturnTo('/ui/tasks/abc/?project=x'), '/ui/tasks/abc/?project=x');
+  assert.equal(safeReturnTo('/ui/tasks?q=' + 'x'.repeat(2048)), null);
   assert.equal(safeReturnTo('//evil.example/ui/tasks'), null);
   assert.equal(safeReturnTo('https://evil.example/ui/tasks'), null);
   assert.equal(safeReturnTo('/ui/login'), null);

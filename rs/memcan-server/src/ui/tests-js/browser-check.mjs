@@ -11,9 +11,6 @@ const SCREENS = process.env.SCREENS ?? null;
 const READ_TOOLS = new Set(['get_todo', 'list_todos', 'export_collection', 'list_collections', 'get_queue_status']);
 const TASK0 = '81cbe927-0000-4000-8000-000000000000';
 const TASK1 = '81cbe928-0000-4000-8000-000000000001';
-const PASSWORD = 'test-pass';
-const basic = (credentials) => `Basic ${Buffer.from(credentials).toString('base64')}`;
-
 if (SCREENS) await mkdir(SCREENS, { recursive: true });
 const browser = await chromium.launch({ executablePath: process.env.CHROMIUM || undefined });
 const context = await browser.newContext({ viewport: { width: 1280, height: 900 } });
@@ -42,11 +39,7 @@ const appGo = (url) =>
   }, url);
 const step = (name) => process.stdout.write(`• ${name}\n`);
 
-const signIn = async (target, password = PASSWORD) => {
-  await target.getByLabel('Username').fill('viewer');
-  await target.getByLabel('Password', { exact: true }).fill(password);
-  await target.getByRole('button', { name: 'Sign in', exact: true }).click();
-};
+const signIn = (target) => target.getByRole('link', { name: 'Sign in with GitHub' }).click();
 
 step('direct task link without a session goes to Sign in and keeps the target');
 await page.goto(`${BASE}/ui/tasks/${TASK0}?project=memcan`);
@@ -65,20 +58,20 @@ for (const control of [
 }
 assert.ok(await page.getByLabel('Theme').isVisible());
 assert.ok(await page.getByRole('link', { name: /^Server:/ }).isVisible());
-assert.equal(await page.getByLabel('Username').getAttribute('autocomplete'), 'username');
-assert.equal(await page.getByLabel('Password', { exact: true }).getAttribute('autocomplete'), 'current-password');
+assert.equal(await page.locator('input[type=password]').count(), 0);
 await shot('01-login');
 
-step('blank and wrong credentials fail with recoverable, generic messages');
-await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-await page.getByText('Enter your username and password.').waitFor();
-await page.getByLabel('Username').fill('viewer');
-await page.getByLabel('Password', { exact: true }).fill('wrong-password');
-await page.getByRole('button', { name: 'Show' }).click();
-assert.equal(await page.getByRole('button', { name: 'Show' }).getAttribute('aria-pressed'), 'true');
-await page.getByRole('button', { name: 'Sign in', exact: true }).click();
-await page.getByText('Invalid username or password.').waitFor();
-assert.equal(await page.getByLabel('Password', { exact: true }).inputValue(), '', 'password cleared after submit');
+step('a denied GitHub sign-in keeps the task link and offers another attempt');
+const githubLogin = '**/ui/auth/github/login?*';
+await page.route(githubLogin, (route) => {
+  const returnTo = new URL(route.request().url()).searchParams.get('returnTo');
+  const query = new URLSearchParams({ login_error: 'login_not_allowed', returnTo });
+  return route.fulfill({ status: 302, headers: { location: `/ui/login?${query}` } });
+});
+await signIn(page);
+await page.getByRole('alert').getByText('This GitHub account is not allowed to sign in.').waitFor();
+assert.ok(await page.getByText('You will return to: task 81cbe927…').isVisible());
+await page.unroute(githubLogin);
 
 step('sign-in opens the task before any export runs');
 await signIn(page);
@@ -396,7 +389,6 @@ step('sign out revokes the session and clears data; health-only dashboard still 
 await page.getByRole('button', { name: 'Sign out' }).click();
 await page.getByText('Signed out.', { exact: true }).waitFor();
 const storage = await page.evaluate(() => ({ local: { ...localStorage }, session: { ...sessionStorage }, cookie: document.cookie }));
-assert.ok(!JSON.stringify(storage).includes(PASSWORD), 'password never stored');
 assert.deepEqual(storage.session, {});
 assert.equal(storage.cookie, '', 'session cookie is HttpOnly');
 await page.goto(`${BASE}/ui/dashboard`);
@@ -406,43 +398,16 @@ await shot('10-dashboard-health-only');
 await page.goto(`${BASE}/ui/tasks`);
 await page.waitForURL(/\/ui\/login/);
 
-step('valid proxy Basic credentials open the UI without the form; sign-out says how to finish');
-{
-  const proxied = await browser.newContext({ extraHTTPHeaders: { Authorization: basic(`viewer:${PASSWORD}`) } });
-  const viaProxy = await proxied.newPage();
-  viaProxy.on('dialog', (dialog) => {
-    problems.push(`unexpected dialog: ${dialog.message()}`);
-    dialog.dismiss();
-  });
-  await viaProxy.goto(`${BASE}/ui/tasks/${TASK1}`);
-  await viaProxy.getByRole('heading', { name: /Task 1: Review extraction/ }).waitFor();
-  assert.equal(await viaProxy.getByRole('heading', { name: 'Sign in to MemCan' }).count(), 0);
-  const basicCall = (await calls()).reverse().find((c) => c.tool === 'get_todo');
-  assert.equal(basicCall.sessionMethod, 'basic');
-  await viaProxy.getByRole('button', { name: 'Sign out' }).click();
-  await viaProxy.getByText(/close the browser to sign out completely/).waitFor();
-  await proxied.close();
-
-  const wrong = await browser.newContext({ extraHTTPHeaders: { Authorization: basic('viewer:wrong') } });
-  const wrongPage = await wrong.newPage();
-  wrongPage.on('dialog', (dialog) => {
-    problems.push(`unexpected dialog: ${dialog.message()}`);
-    dialog.dismiss();
-  });
-  await wrongPage.goto(`${BASE}/ui/tasks`);
-  await wrongPage.waitForURL(/\/ui\/login/);
-  await wrongPage.getByRole('heading', { name: 'Sign in to MemCan' }).waitFor();
-  await wrong.close();
-}
-
 step('network assertions');
 const all = await calls();
 for (const call of all) assert.ok(READ_TOOLS.has(call.tool), `unexpected tool ${call.tool}`);
 for (const request of requests) {
   assert.ok(request.url.startsWith(BASE), `external request ${request.url}`);
-  assert.ok(!request.url.includes(PASSWORD), 'password in URL');
   assert.notEqual(new URL(request.url).pathname, '/mcp', 'the browser never calls the agent MCP endpoint');
-  if (request.body?.includes(PASSWORD)) assert.ok(request.url.endsWith('/ui/auth/login'), `password sent to ${request.url}`);
+  if (new URL(request.url).pathname === '/ui/auth/github/login') {
+    assert.equal(request.method, 'GET');
+    assert.equal(request.body, null);
+  }
   assert.equal(request.headers.authorization, undefined, `no Authorization header from the app: ${request.url}`);
 }
 const mcpRequests = requests.filter((r) => r.url.endsWith('/ui/api/mcp'));

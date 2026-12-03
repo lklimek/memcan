@@ -13,9 +13,7 @@ const tabA = await context.newPage();
 const tabB = await context.newPage();
 
 const signIn = async (page) => {
-  await page.getByLabel('Username').fill('viewer');
-  await page.getByLabel('Password', { exact: true }).fill('test-pass');
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('link', { name: 'Sign in with GitHub' }).click();
   await page.waitForURL(/\/ui\/tasks/);
 };
 

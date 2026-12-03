@@ -1,18 +1,17 @@
 // Dev-only mock MemCan server for browser checks: serves the static UI under /ui/ with the
 // production headers and fakes /health, /ui/auth/* and /ui/api/mcp with fixture data. Never
-// embedded or served by memcan-server. Usage: node mock-server.mjs [port]  (sign-in: viewer/test-pass)
+// embedded or served by memcan-server. Usage: node mock-server.mjs [port]
 
 import { randomBytes } from 'node:crypto';
 import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
 import { extname, join, normalize } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { safeReturnTo } from '../static/router.js';
 
 const STATIC_DIR = fileURLToPath(new URL('../static/', import.meta.url));
 const PORT = Number(process.argv[2] ?? 8199);
 const USERNAME = 'viewer';
-const PASSWORD = 'test-pass';
-const BASIC = `Basic ${Buffer.from(`${USERNAME}:${PASSWORD}`).toString('base64')}`;
 const COOKIE = 'memcan_ui';
 // Plain HTTP sign-in is allowed unless MOCK_SECURE=1 (then the UI must show "HTTPS required").
 const INSECURE_ALLOWED = process.env.MOCK_SECURE !== '1';
@@ -128,21 +127,20 @@ async function readBody(req) {
 
 let sessionCounter = 0;
 const sessions = new Set();
-/** UI sign-in sessions: cookie value → { csrf, method }. */
+/** UI sign-in sessions: cookie value → CSRF token. */
 const uiSessions = new Map();
 
 function uiSession(req) {
   const pair = (req.headers.cookie ?? '').split(';').map((part) => part.trim()).find((part) => part.startsWith(`${COOKIE}=`));
   const id = pair?.slice(COOKIE.length + 1);
-  return id && uiSessions.has(id) ? { id, ...uiSessions.get(id) } : null;
+  return id && uiSessions.has(id) ? { id, csrf: uiSessions.get(id) } : null;
 }
 
-function startUiSession(res, method) {
+function startUiSession(res) {
   const id = randomBytes(32).toString('base64url');
   const csrf = randomBytes(32).toString('base64url');
-  uiSessions.set(id, { csrf, method });
+  uiSessions.set(id, csrf);
   res.setHeader('set-cookie', `${COOKIE}=${id}; Path=/ui; HttpOnly; SameSite=Strict`);
-  return { csrf, method };
 }
 
 function signedIn(session) {
@@ -150,7 +148,6 @@ function signedIn(session) {
     authenticated: true,
     username: USERNAME,
     role: 'viewer',
-    method: session.method,
     csrfToken: session.csrf,
     idleExpiresIn: 1800,
     absoluteExpiresIn: 28800,
@@ -162,25 +159,24 @@ function sameOrigin(req) {
   return req.headers.origin === `http://${req.headers.host}` && INSECURE_ALLOWED;
 }
 
-async function handleAuth(req, res, path) {
+function handleAuth(req, res, url) {
+  const path = url.pathname;
   if (path === '/ui/auth/session' && req.method === 'GET') {
     const existing = uiSession(req);
     if (existing) return json(res, 200, signedIn(existing));
-    if (req.headers.authorization === BASIC) return json(res, 200, signedIn(startUiSession(res, 'basic')));
     return json(res, 200, { authenticated: false, insecureHttpAllowed: INSECURE_ALLOWED });
+  }
+  if (path === '/ui/auth/github/login' && req.method === 'GET') {
+    // The Rust tests exercise the OAuth handshake. Here the redirect stands in for its callback.
+    if (!INSECURE_ALLOWED) return json(res, 403, { error: 'cross_origin' });
+    const previous = uiSession(req);
+    if (previous) uiSessions.delete(previous.id);
+    startUiSession(res);
+    res.writeHead(302, { location: safeReturnTo(url.searchParams.get('returnTo')) ?? '/ui/tasks' });
+    return res.end();
   }
   if (req.method !== 'POST') return json(res, 405, { error: 'method_not_allowed' });
   if (!sameOrigin(req)) return json(res, 403, { error: 'cross_origin', message: 'Cross-origin requests are not allowed.' });
-  if (path === '/ui/auth/login') {
-    const body = JSON.parse(await readBody(req));
-    calls.push({ method: 'login', hasAuthorization: Boolean(req.headers.authorization) });
-    if (body.username !== USERNAME || body.password !== PASSWORD) {
-      return json(res, 401, { error: 'invalid_credentials', message: 'Invalid username or password.' });
-    }
-    const previous = uiSession(req);
-    if (previous) uiSessions.delete(previous.id);
-    return json(res, 200, signedIn(startUiSession(res, 'session')));
-  }
   const session = uiSession(req);
   if (path === '/ui/auth/logout') {
     if (session) {
@@ -214,7 +210,6 @@ async function handleMcp(req, res) {
     tool: message.params?.name ?? null,
     args: message.params?.arguments ?? null,
     hasAuthorization: Boolean(req.headers.authorization),
-    sessionMethod: session.method,
     session: req.headers['mcp-session-id'] ?? null,
     protocol: req.headers['mcp-protocol-version'] ?? null,
   });
@@ -266,7 +261,7 @@ function securityHeaders(res) {
   res.setHeader('referrer-policy', 'no-referrer');
 }
 
-const APP_ROUTE = /^\/ui(\/|\/tasks\/?|\/dashboard|\/login|\/tasks\/[^/]+)?$/;
+const APP_ROUTE = /^\/ui(?:\/tasks(?:\/[^/]+)?|\/dashboard|\/login)?\/*$/;
 
 const server = createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -277,7 +272,7 @@ const server = createServer(async (req, res) => {
     }
     if (url.pathname.startsWith('/ui/auth/')) {
       securityHeaders(res);
-      return await handleAuth(req, res, url.pathname);
+      return handleAuth(req, res, url);
     }
     if (url.pathname === '/health') {
       return json(res, 200, {

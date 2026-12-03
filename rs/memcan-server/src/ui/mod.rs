@@ -19,13 +19,12 @@ use axum::{
     response::{IntoResponse, Response},
     routing::{any, get, post},
 };
-use base64::{Engine as _, engine::general_purpose::STANDARD};
 use memcan_core::config::Settings;
 use tokio::sync::Semaphore;
 use tracing::{Instrument, info, info_span, warn};
 
 pub use api::McpDispatch;
-use auth::{Account, Auth, MAX_AUTH_HEADER_LEN, Role};
+use auth::{Auth, Github, Role};
 
 const CONTENT_SECURITY_POLICY: HeaderValue = HeaderValue::from_static(
     "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'",
@@ -37,10 +36,6 @@ const CSS: &str = "text/css; charset=utf-8";
 const SVG: &str = "image/svg+xml";
 
 const SHELL: &str = include_str!("static/index.html");
-
-/// Below this length `MEMCAN_WEBUI_PASSWORD` draws a startup warning: the sign-in backoff bounds
-/// guessing to a few hundred tries a day, which only a long random password makes irrelevant.
-const MIN_PASSWORD_CHARS: usize = 12;
 
 /// Embedded assets served under `/ui/static/<path>`; anything else there is a 404.
 const ASSETS: &[(&str, &str, &str)] = &[
@@ -84,23 +79,37 @@ struct UiState {
     auth: Auth,
     dispatch: McpDispatch,
     mcp_permits: Arc<Semaphore>,
-    /// Idle bound for UI POST bodies (`MEMCAN_BODY_READ_TIMEOUT`).
+    /// Idle bound for UI MCP POST bodies (`MEMCAN_BODY_READ_TIMEOUT`).
     body_read_timeout: Duration,
 }
 
-/// Build the web UI when its shared account is fully and validly configured; `dispatch` is the
+/// Build the web UI when GitHub sign-in is fully and validly configured; `dispatch` is the
 /// in-process MCP endpoint behind `/ui/api/mcp`.
 pub fn router(settings: &Settings, dispatch: McpDispatch) -> Option<Router> {
     let auth = auth_from(settings)?;
-    let state = Arc::new(UiState {
+    Some(ui_router(ui_state(settings, dispatch, auth)))
+}
+
+fn ui_state(settings: &Settings, dispatch: McpDispatch, auth: Auth) -> Arc<UiState> {
+    Arc::new(UiState {
         auth,
         dispatch,
         mcp_permits: Arc::new(Semaphore::new(api::MAX_CONCURRENT_CALLS)),
         body_read_timeout: Duration::from_secs(settings.mcp_body_read_timeout_secs),
-    });
+    })
+}
+
+fn ui_router(state: Arc<UiState>) -> Router {
     let backend = Router::new()
         .route("/ui/auth/session", get(auth::session))
-        .route("/ui/auth/login", post(auth::login))
+        .route(
+            "/ui/auth/github/login",
+            get(auth::login).head(oauth_method_not_allowed),
+        )
+        .route(
+            "/ui/auth/github/callback",
+            get(auth::callback).head(oauth_method_not_allowed),
+        )
         .route("/ui/auth/logout", post(auth::logout))
         .route("/ui/auth/activity", post(auth::activity))
         .route("/ui/api/mcp", post(api::mcp))
@@ -112,50 +121,30 @@ pub fn router(settings: &Settings, dispatch: McpDispatch) -> Option<Router> {
         .route("/ui/api/{*rest}", any(auth::not_found))
         .with_state(state)
         .layer(middleware::from_fn(request_span));
-    let routes = Router::new()
+    Router::new()
         .route("/ui", get(shell))
         .route("/ui/", get(shell))
         .route("/ui/static/{*path}", get(asset))
         .route("/ui/{*rest}", get(shell))
         .merge(backend)
-        .layer(middleware::from_fn(security_headers));
-    Some(routes)
+        .layer(middleware::from_fn(security_headers))
 }
 
 /// Validate the UI settings; any problem disables the UI with a warning naming the variable.
 fn auth_from(settings: &Settings) -> Option<Auth> {
-    let (Some(username), Some(password)) = (
-        settings
-            .webui_username
-            .as_deref()
-            .filter(|value| !value.is_empty()),
-        settings
-            .webui_password
-            .as_deref()
-            .filter(|value| !value.is_empty()),
-    ) else {
-        warn!(
-            "web UI disabled: set MEMCAN_WEBUI_USERNAME and MEMCAN_WEBUI_PASSWORD to enable /ui*"
-        );
-        return None;
+    let github = match Github::new(
+        settings.webui_github_client_id.as_deref(),
+        settings.webui_github_client_secret.as_deref(),
+        settings.webui_public_url.as_deref(),
+        settings.webui_github_allowed_ids.as_deref(),
+        settings.webui_allow_insecure_http,
+    ) {
+        Ok(github) => github,
+        Err(error) => {
+            warn!(%error, "web UI disabled");
+            return None;
+        }
     };
-    if username.contains(':') {
-        warn!(
-            "web UI disabled: MEMCAN_WEBUI_USERNAME must not contain ':' (Basic Auth uses it as the credential separator)"
-        );
-        return None;
-    }
-    // Basic credentials for the account must fit MAX_AUTH_HEADER_LEN, or proxy Basic sign-in
-    // would always fail regardless of correctness.
-    if STANDARD.encode(format!("{username}:{password}")).len() + "Basic ".len()
-        > MAX_AUTH_HEADER_LEN
-    {
-        warn!(
-            limit = MAX_AUTH_HEADER_LEN,
-            "web UI disabled: MEMCAN_WEBUI_USERNAME and MEMCAN_WEBUI_PASSWORD are too long — their Basic Auth header would exceed the accepted limit. Shorten them."
-        );
-        return None;
-    }
     let role = match settings.webui_role.as_deref() {
         None => Role::Viewer,
         Some(value) => match Role::parse(value) {
@@ -179,29 +168,25 @@ fn auth_from(settings: &Settings) -> Option<Auth> {
         );
         return None;
     }
-    if password.chars().count() < MIN_PASSWORD_CHARS {
-        warn!(
-            min_chars = MIN_PASSWORD_CHARS,
-            "MEMCAN_WEBUI_PASSWORD is short: online guessing is only slowed, not stopped, so use at least 12 random characters"
-        );
-    }
-    if settings.webui_allow_insecure_http {
-        warn!(
-            "web UI accepts sign-in over plain HTTP (MEMCAN_WEBUI_ALLOW_INSECURE_HTTP=true): passwords and session cookies can be intercepted; terminate TLS at the proxy and unset it"
-        );
+    if github.insecure_http() {
+        warn!("web UI uses an HTTP origin; OAuth codes and session cookies travel without TLS");
     }
     info!(
         idle_secs = idle,
         absolute_secs = absolute,
-        "web UI mounted at /ui with session sign-in"
+        "web UI mounted at /ui with GitHub sign-in"
     );
     Some(Auth::new(
-        Account::new(username, password, role),
-        settings.webui_allow_insecure_http,
+        github,
+        role,
         &settings.mcp_allowed_hosts,
         Duration::from_secs(idle),
         Duration::from_secs(absolute),
     ))
+}
+
+async fn oauth_method_not_allowed() -> impl IntoResponse {
+    (StatusCode::METHOD_NOT_ALLOWED, [(header::ALLOW, "GET")])
 }
 
 /// Tag every security log line from the UI backend with the request it belongs to.
@@ -241,12 +226,11 @@ async fn security_headers(request: Request, next: Next) -> Response {
 /// Routes the single-page app renders; any other `/ui/*` path gets the shell with a 404
 /// status so the app can show its own Not found page.
 fn is_app_route(path: &str) -> bool {
-    matches!(
-        path,
-        "/ui" | "/ui/" | "/ui/tasks" | "/ui/tasks/" | "/ui/dashboard" | "/ui/login"
-    ) || path
-        .strip_prefix("/ui/tasks/")
-        .is_some_and(|id| !id.is_empty() && !id.contains('/'))
+    let path = path.trim_end_matches('/');
+    matches!(path, "/ui" | "/ui/tasks" | "/ui/dashboard" | "/ui/login")
+        || path
+            .strip_prefix("/ui/tasks/")
+            .is_some_and(|id| !id.is_empty() && !id.contains('/'))
 }
 
 async fn shell(uri: Uri) -> Response {
@@ -268,7 +252,7 @@ async fn asset(Path(path): Path<String>) -> Response {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::sync::Mutex;
 
     use axum::{
@@ -276,7 +260,6 @@ mod tests {
         body::{Body, to_bytes},
         http::{HeaderMap, Request, StatusCode, header},
     };
-    use base64::engine::general_purpose::STANDARD;
     use memcan_core::config::Settings;
     use serde_json::{Value, json};
     use tower::ServiceExt;
@@ -286,10 +269,12 @@ mod tests {
     const HOST: &str = "localhost:8190";
     const ORIGIN: &str = "https://localhost:8190";
 
-    fn credentials() -> Settings {
+    pub(crate) fn credentials() -> Settings {
         Settings {
-            webui_username: Some("testuser".into()),
-            webui_password: Some("testpass".into()),
+            webui_github_client_id: Some("client-id".into()),
+            webui_github_client_secret: Some("client-secret".into()),
+            webui_github_allowed_ids: Some("42, 43".into()),
+            webui_public_url: Some(ORIGIN.into()),
             ..Settings::default()
         }
     }
@@ -345,7 +330,26 @@ mod tests {
 
     fn app_with(settings: &Settings) -> (Router, Seen) {
         let (dispatch, seen) = fake_dispatch();
-        (router(settings, dispatch).unwrap(), seen)
+        (router_with_test_sessions(settings, dispatch), seen)
+    }
+
+    // BFF tests can start a session without HTTP calls or advancing paused time.
+    pub(crate) fn router_with_test_sessions(settings: &Settings, dispatch: McpDispatch) -> Router {
+        use axum::extract::State;
+
+        let state = ui_state(settings, dispatch, auth_from(settings).unwrap());
+        let test = Router::new()
+            .route(
+                "/_test/session",
+                axum::routing::get(|State(state): State<Arc<UiState>>| async move {
+                    state
+                        .auth
+                        .session_cookie("testuser", None)
+                        .map(|cookie| [(header::SET_COOKIE, cookie)])
+                }),
+            )
+            .with_state(Arc::clone(&state));
+        ui_router(state).merge(test)
     }
 
     fn app() -> (Router, Seen) {
@@ -361,7 +365,13 @@ mod tests {
     }
 
     fn get_with(uri: &str, headers: &[(&str, &str)]) -> Request<Body> {
-        let mut builder = Request::builder().uri(uri).header(header::HOST, HOST);
+        let mut builder = Request::builder().uri(uri);
+        if !headers
+            .iter()
+            .any(|(name, _)| name.eq_ignore_ascii_case("host"))
+        {
+            builder = builder.header(header::HOST, HOST);
+        }
         for (name, value) in headers {
             builder = builder.header(*name, *value);
         }
@@ -387,10 +397,6 @@ mod tests {
             builder = builder.header(name, value);
         }
         builder.body(Body::from(body.to_string())).unwrap()
-    }
-
-    fn basic(value: &str) -> String {
-        format!("Basic {}", STANDARD.encode(value))
     }
 
     async fn body_text(response: Response) -> String {
@@ -422,27 +428,17 @@ mod tests {
         set_cookie.split(';').next().unwrap().to_string()
     }
 
-    struct Signed {
-        cookie: String,
-        csrf: String,
+    pub(crate) struct Signed {
+        pub(crate) cookie: String,
+        pub(crate) csrf: String,
     }
 
-    async fn sign_in(app: &Router) -> Signed {
-        let response = app
-            .clone()
-            .oneshot(post(
-                "/ui/auth/login",
-                r#"{"username":"testuser","password":"testpass"}"#,
-                &[],
-            ))
-            .await
-            .unwrap();
+    pub(crate) async fn sign_in(app: &Router) -> Signed {
+        let response = app.clone().oneshot(get("/_test/session")).await.unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let cookie = cookie_pair(&set_cookie(&response));
-        let csrf = body_json(response).await["csrfToken"]
-            .as_str()
-            .unwrap()
-            .to_string();
+        let (_, state) = session_state(app, &[("cookie", &cookie)]).await;
+        let csrf = state["csrfToken"].as_str().unwrap().to_string();
         Signed { cookie, csrf }
     }
 
@@ -485,21 +481,24 @@ mod tests {
     // ── configuration ─────────────────────────────────────────────────────
 
     #[tokio::test]
-    async fn webui_router_is_fail_closed_without_both_credentials() {
+    async fn webui_router_is_fail_closed_without_complete_oauth_settings() {
         let cases = [
             Settings::default(),
             Settings {
-                webui_username: Some("testuser".into()),
-                ..Settings::default()
+                webui_github_client_id: None,
+                ..credentials()
             },
             Settings {
-                webui_password: Some("testpass".into()),
-                ..Settings::default()
+                webui_github_client_secret: Some(" ".into()),
+                ..credentials()
             },
             Settings {
-                webui_username: Some(String::new()),
-                webui_password: Some("testpass".into()),
-                ..Settings::default()
+                webui_github_allowed_ids: None,
+                ..credentials()
+            },
+            Settings {
+                webui_public_url: None,
+                ..credentials()
             },
         ];
 
@@ -510,15 +509,23 @@ mod tests {
     }
 
     #[test]
-    fn webui_router_refuses_invalid_account_settings() {
+    fn webui_router_refuses_invalid_oauth_settings() {
         let (dispatch, _) = fake_dispatch();
         let invalid = [
             Settings {
-                webui_password: Some("x".repeat(1024)),
+                webui_github_allowed_ids: Some("42, 42".into()),
                 ..credentials()
             },
             Settings {
-                webui_username: Some("user:name".into()),
+                webui_github_allowed_ids: Some("42, *".into()),
+                ..credentials()
+            },
+            Settings {
+                webui_public_url: Some("https://memcan.example/ui".into()),
+                ..credentials()
+            },
+            Settings {
+                webui_public_url: Some("http://localhost:8190".into()),
                 ..credentials()
             },
             Settings {
@@ -685,7 +692,7 @@ mod tests {
             get("/ui/static/nope.js"),
             get("/ui/auth/session"),
             post("/ui/api/mcp", "{}", &[]),
-            post("/ui/auth/login", r#"{"username":"x","password":"y"}"#, &[]),
+            get("/ui/auth/github/login"),
         ] {
             let uri = request.uri().to_string();
             let response = app.clone().oneshot(request).await.unwrap();
@@ -722,35 +729,241 @@ mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn webui_login_rejects_wrong_credentials_generically() {
+    #[tokio::test]
+    async fn webui_oauth_login_redirects_to_github_with_browser_bound_state_and_pkce() {
         let (app, _) = app();
-        let mut bodies = Vec::new();
-        for body in [
-            r#"{"username":"testuser","password":"wrong"}"#,
-            r#"{"username":"nobody","password":"testpass"}"#,
-            r#"{"username":"TestUser","password":"testpass"}"#,
-            r#"{"username":"","password":""}"#,
-        ] {
-            let response = app
-                .clone()
-                .oneshot(post("/ui/auth/login", body, &[]))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED, "{body}");
-            assert!(response.headers().get(header::SET_COOKIE).is_none());
-            assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
-            bodies.push(body_json(response).await);
-            // Stay clear of the sign-in backoff between cases.
-            tokio::time::advance(Duration::from_secs(30)).await;
+        let response = app.oneshot(get("/ui/auth/github/login")).await.unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let location = response.headers()[header::LOCATION].to_str().unwrap();
+        assert!(location.starts_with("https://github.com/login/oauth/authorize?"));
+        assert!(location.contains("code_challenge_method=S256"));
+        assert!(location.contains("state="));
+        let cookie = set_cookie(&response);
+        assert!(cookie.starts_with("__Host-memcan_ui_oauth="));
+        assert!(cookie.contains("Path=/; Secure; HttpOnly; SameSite=Lax; Max-Age=300"));
+    }
+
+    struct OAuthStart {
+        state: String,
+        cookie: String,
+        challenge: String,
+    }
+
+    async fn start_oauth(app: &Router, target: &str, old_session: &str) -> OAuthStart {
+        let mut url = reqwest::Url::parse(&format!("{ORIGIN}/ui/auth/github/login")).unwrap();
+        url.query_pairs_mut().append_pair("returnTo", target);
+        let response = app
+            .clone()
+            .oneshot(get_with(url.as_str(), &[("cookie", old_session)]))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let authorize =
+            reqwest::Url::parse(response.headers()[header::LOCATION].to_str().unwrap()).unwrap();
+        let pairs: std::collections::HashMap<_, _> = authorize.query_pairs().collect();
+        assert_eq!(pairs["client_id"], "client-id");
+        assert_eq!(
+            pairs["redirect_uri"],
+            format!("{ORIGIN}/ui/auth/github/callback")
+        );
+        assert!(!pairs.contains_key("client_secret"));
+        let cookie = cookie_pair(&set_cookie(&response));
+        assert_eq!(cookie.split_once('=').unwrap().1, pairs["state"]);
+        OAuthStart {
+            state: pairs["state"].to_string(),
+            challenge: pairs["code_challenge"].to_string(),
+            cookie,
         }
-        assert!(bodies.windows(2).all(|pair| pair[0] == pair[1]));
-        assert_eq!(bodies[0]["error"], "invalid_credentials");
-        assert_eq!(bodies[0]["message"], "Invalid username or password.");
+    }
+
+    async fn finish_oauth(app: &Router, started: &OAuthStart, cookie: &str) -> Response {
+        app.clone()
+            .oneshot(get_with(
+                &format!(
+                    "/ui/auth/github/callback?code=github-code&state={}",
+                    started.state
+                ),
+                &[("cookie", cookie), ("sec-fetch-site", "cross-site")],
+            ))
+            .await
+            .unwrap()
+    }
+
+    fn oauth_app(github: &mockito::Server) -> (Router, Arc<UiState>) {
+        let settings = credentials();
+        let (dispatch, _) = fake_dispatch();
+        let mut auth = auth_from(&settings).unwrap();
+        auth.mock_github(&github.url());
+        let state = ui_state(&settings, dispatch, auth);
+        (ui_router(Arc::clone(&state)), state)
+    }
+
+    async fn mock_identity(
+        github: &mut mockito::Server,
+        login: &str,
+        user_id: u64,
+        challenge: String,
+    ) -> (mockito::Mock, mockito::Mock) {
+        use base64::{Engine as _, engine::general_purpose::URL_SAFE_NO_PAD};
+        use mockito::Matcher;
+        use sha2::{Digest, Sha256};
+        let token = github
+            .mock("POST", "/login/oauth/access_token")
+            .match_header("accept", "application/json")
+            .match_body(Matcher::AllOf(vec![
+                Matcher::UrlEncoded("client_id".into(), "client-id".into()),
+                Matcher::UrlEncoded("client_secret".into(), "client-secret".into()),
+                Matcher::UrlEncoded("code".into(), "github-code".into()),
+                Matcher::UrlEncoded(
+                    "redirect_uri".into(),
+                    format!("{ORIGIN}/ui/auth/github/callback"),
+                ),
+            ]))
+            .match_request(move |request| {
+                let Ok(body) = request.utf8_lossy_body() else {
+                    return false;
+                };
+                let mut form = reqwest::Url::parse("https://example.test/").unwrap();
+                form.set_query(Some(&body));
+                form.query_pairs().any(|(name, value)| {
+                    name == "code_verifier"
+                        && value.len() == 43
+                        && URL_SAFE_NO_PAD.encode(Sha256::digest(value.as_bytes())) == challenge
+                })
+            })
+            .with_body(r#"{"access_token":"fake-github-token"}"#)
+            .expect(1)
+            .create_async()
+            .await;
+        let user = github
+            .mock("GET", "/user")
+            .match_header("authorization", "Bearer fake-github-token")
+            .match_header("user-agent", "memcan")
+            .with_body(json!({"login": login, "id": user_id}).to_string())
+            .expect(1)
+            .create_async()
+            .await;
+        (token, user)
     }
 
     #[tokio::test]
-    async fn webui_login_issues_a_secure_session_cookie_and_csrf_token() {
+    async fn webui_oauth_callback_requires_matching_browser_state_and_rotates_the_session_once() {
+        let mut github = mockito::Server::new_async().await;
+        let (app, state) = oauth_app(&github);
+        let old = state.auth.session_cookie("testuser", None).unwrap();
+        let old_cookie = cookie_pair(old.to_str().unwrap());
+        let target = "/ui/tasks/abc/?project=memcan";
+        let started = start_oauth(&app, target, &old_cookie).await;
+        let (token, user) =
+            mock_identity(&mut github, "renamed-user", 42, started.challenge.clone()).await;
+
+        let invalid = finish_oauth(&app, &started, "__Host-memcan_ui_oauth=wrong").await;
+        assert_eq!(
+            invalid.headers()[header::LOCATION],
+            "/ui/login?login_error=state_mismatch"
+        );
+        assert!(invalid.headers().get(header::SET_COOKIE).is_none());
+        let (_, prior) = session_state(&app, &[("cookie", &old_cookie)]).await;
+        assert_eq!(prior["authenticated"], true);
+
+        let response = finish_oauth(&app, &started, &started.cookie).await;
+        assert_eq!(response.status(), StatusCode::FOUND);
+        assert_eq!(response.headers()[header::LOCATION], target);
+        let mut cookies = response.headers().get_all(header::SET_COOKIE).iter();
+        assert!(
+            cookies
+                .next()
+                .unwrap()
+                .to_str()
+                .unwrap()
+                .contains("SameSite=Lax; Max-Age=0")
+        );
+        let session_cookie = cookies.next().unwrap().to_str().unwrap();
+        assert!(session_cookie.starts_with("__Host-memcan_ui="));
+        assert!(session_cookie.ends_with("Path=/; HttpOnly; Secure; SameSite=Strict"));
+        let pair = cookie_pair(session_cookie);
+        assert_ne!(pair, old_cookie);
+        let (_, current) = session_state(&app, &[("cookie", &pair)]).await;
+        assert_eq!(current["username"], "renamed-user");
+        assert_eq!(current["role"], "viewer");
+        assert!((1799..=1800).contains(&current["idleExpiresIn"].as_u64().unwrap()));
+        assert!((28799..=28800).contains(&current["absoluteExpiresIn"].as_u64().unwrap()));
+        let csrf = current["csrfToken"].as_str().unwrap();
+        assert_eq!(csrf.len(), 43);
+        assert!(!pair.contains(csrf));
+        assert!(!current.to_string().contains("fake-github-token"));
+        let (_, prior) = session_state(&app, &[("cookie", &old_cookie)]).await;
+        assert_eq!(prior["authenticated"], false);
+
+        let replay = finish_oauth(&app, &started, &started.cookie).await;
+        assert_eq!(
+            replay.headers()[header::LOCATION],
+            "/ui/login?login_error=state_mismatch"
+        );
+        assert_eq!(
+            replay.headers().get_all(header::SET_COOKIE).iter().count(),
+            1
+        );
+        token.assert_async().await;
+        user.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn webui_oauth_callback_denies_unlisted_accounts_and_discards_external_return_paths() {
+        let mut github = mockito::Server::new_async().await;
+        let (app, _) = oauth_app(&github);
+        let started = start_oauth(&app, "/ui/../mcp", "").await;
+        let (token, user) =
+            mock_identity(&mut github, "testuser", 44, started.challenge.clone()).await;
+        let response = finish_oauth(&app, &started, &started.cookie).await;
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/ui/login?login_error=login_not_allowed"
+        );
+        assert_eq!(
+            response
+                .headers()
+                .get_all(header::SET_COOKIE)
+                .iter()
+                .count(),
+            1
+        );
+        assert!(set_cookie(&response).starts_with("__Host-memcan_ui_oauth=;"));
+        token.assert_async().await;
+        user.assert_async().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn webui_oauth_state_expires_and_cancelled_sign_in_preserves_the_task_link() {
+        let (app, _) = app();
+        let started = start_oauth(&app, "/ui/tasks/abc", "").await;
+        let response = app
+            .clone()
+            .oneshot(get_with(
+                &format!(
+                    "/ui/auth/github/callback?error=access_denied&state={}",
+                    started.state
+                ),
+                &[("cookie", &started.cookie)],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.headers()[header::LOCATION],
+            "/ui/login?login_error=login_cancelled&returnTo=%2Fui%2Ftasks%2Fabc"
+        );
+
+        let started = start_oauth(&app, "/ui/tasks/abc", "").await;
+        tokio::time::advance(Duration::from_secs(300)).await;
+        let expired = finish_oauth(&app, &started, &started.cookie).await;
+        assert_eq!(
+            expired.headers()[header::LOCATION],
+            "/ui/login?login_error=state_mismatch"
+        );
+    }
+
+    #[tokio::test]
+    async fn webui_legacy_password_and_basic_credentials_cannot_sign_in() {
         let (app, _) = app();
         let response = app
             .clone()
@@ -761,174 +974,20 @@ mod tests {
             ))
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-        let cookie = set_cookie(&response);
-        let (pair, attributes) = cookie.split_once("; ").unwrap();
-        let value = pair.strip_prefix("__Host-memcan_ui=").unwrap();
-        assert!(value.len() >= 43, "256-bit opaque ID");
-        assert_eq!(attributes, "Path=/; HttpOnly; Secure; SameSite=Strict");
-        let body = body_json(response).await;
-        assert_eq!(body["authenticated"], true);
-        assert_eq!(body["username"], "testuser");
-        assert_eq!(body["role"], "viewer");
-        assert_eq!(body["method"], "session");
-        assert_eq!(body["idleExpiresIn"], 1800);
-        assert_eq!(body["absoluteExpiresIn"], 28800);
-        let csrf = body["csrfToken"].as_str().unwrap();
-        assert!(csrf.len() >= 43 && csrf != value);
-        assert!(
-            !body.to_string().contains(value),
-            "cookie not readable by JS"
-        );
-
-        let (_, state) = session_state(&app, &[("cookie", pair)]).await;
-        assert_eq!(state["authenticated"], true);
-        assert_eq!(state["csrfToken"], csrf);
-    }
-
-    #[tokio::test]
-    async fn webui_login_rotates_the_session() {
-        let (app, _) = app();
-        let first = sign_in(&app).await;
+        assert_eq!(response.status(), StatusCode::NOT_FOUND);
+        let basic = "Basic dGVzdHVzZXI6dGVzdHBhc3M=";
+        let (response, state) = session_state(&app, &[("authorization", basic)]).await;
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(state["authenticated"], false);
         let response = app
-            .clone()
-            .oneshot(post(
-                "/ui/auth/login",
-                r#"{"username":"testuser","password":"testpass"}"#,
-                &[("cookie", first.cookie.as_str())],
-            ))
-            .await
-            .unwrap();
-        let second = cookie_pair(&set_cookie(&response));
-        assert_ne!(second, first.cookie);
-        let (_, state) = session_state(&app, &[("cookie", &first.cookie)]).await;
-        assert_eq!(state["authenticated"], false, "old session revoked");
-        let (_, state) = session_state(&app, &[("cookie", &second)]).await;
-        assert_eq!(state["authenticated"], true);
-    }
-
-    #[tokio::test]
-    async fn webui_valid_basic_credentials_are_exchanged_for_a_session() {
-        let (app, _) = app();
-        let authorization = basic("testuser:testpass");
-        let (response, state) = session_state(&app, &[("authorization", &authorization)]).await;
-        assert_eq!(state["authenticated"], true);
-        assert_eq!(state["method"], "basic");
-        assert_eq!(state["role"], "viewer");
-        let cookie = cookie_pair(&set_cookie(&response));
-        let signed = Signed {
-            cookie,
-            csrf: state["csrfToken"].as_str().unwrap().to_string(),
-        };
-        let response = call(
-            &app,
-            &signed,
-            tool_call(1, "get_todo", json!({"todo_id": "a"})),
-        )
-        .await;
-        assert_eq!(response.status(), StatusCode::OK);
-    }
-
-    #[tokio::test]
-    async fn webui_invalid_basic_credentials_are_unauthenticated_without_challenge() {
-        let (app, _) = app();
-        for authorization in [
-            basic("testuser:wrong"),
-            basic("wrong:testpass"),
-            basic("testuser"),
-            "Basic not-valid-base64!!!".to_string(),
-            basic(&format!("testuser:{}", "x".repeat(1024))),
-        ] {
-            let (response, state) = session_state(&app, &[("authorization", &authorization)]).await;
-            assert_eq!(response.status(), StatusCode::OK);
-            assert!(response.headers().get(header::SET_COOKIE).is_none());
-            assert_eq!(state["authenticated"], false, "{authorization}");
-        }
-    }
-
-    #[tokio::test]
-    async fn webui_basic_header_alone_never_authorizes_the_api() {
-        let (app, seen) = app();
-        let authorization = basic("testuser:testpass");
-        let response = app
-            .clone()
             .oneshot(post(
                 "/ui/api/mcp",
                 &tool_call(1, "get_todo", json!({})).to_string(),
-                &[("authorization", authorization.as_str())],
+                &[("authorization", basic)],
             ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert!(response.headers().get(header::WWW_AUTHENTICATE).is_none());
-        assert_eq!(body_json(response).await["error"], "unauthenticated");
-        assert!(seen.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test(start_paused = true)]
-    async fn webui_sign_in_backs_off_briefly_across_form_and_basic_attempts() {
-        let (app, _) = app();
-        for body in [
-            r#"{"username":"testuser","password":"wrong"}"#,
-            r#"{"username":"someone","password":"else"}"#,
-        ] {
-            let response = app
-                .clone()
-                .oneshot(post("/ui/auth/login", body, &[]))
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        }
-        session_state(&app, &[("authorization", &basic("testuser:wrong"))]).await;
-
-        let correct = r#"{"username":"testuser","password":"testpass"}"#;
-        let response = app
-            .clone()
-            .oneshot(post("/ui/auth/login", correct, &[]))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
-        assert_eq!(response.headers().get(header::RETRY_AFTER).unwrap(), "1");
-        assert_eq!(body_json(response).await["error"], "throttled");
-        let (_, state) =
-            session_state(&app, &[("authorization", &basic("testuser:testpass"))]).await;
-        assert_eq!(state["authenticated"], false, "Basic is throttled too");
-
-        tokio::time::advance(Duration::from_secs(1)).await;
-        let response = app
-            .clone()
-            .oneshot(post("/ui/auth/login", correct, &[]))
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "the wait is short, not a lockout"
-        );
-    }
-
-    #[tokio::test]
-    async fn webui_repeated_stale_basic_header_counts_once() {
-        let (app, _) = app();
-        let stale = basic("testuser:old-password");
-        for _ in 0..10 {
-            let (_, state) = session_state(&app, &[("authorization", &stale)]).await;
-            assert_eq!(state["authenticated"], false);
-        }
-        let response = app
-            .clone()
-            .oneshot(post(
-                "/ui/auth/login",
-                r#"{"username":"testuser","password":"testpass"}"#,
-                &[],
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            response.status(),
-            StatusCode::OK,
-            "page loads resending one cached credential do not build up a backoff"
-        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -940,12 +999,6 @@ mod tests {
                 Result<bytes::Bytes, std::io::Error>,
             >())
         };
-        let mut login = post("/ui/auth/login", "", &[]);
-        *login.body_mut() = stalled();
-        let response = app.clone().oneshot(login).await.unwrap();
-        assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
-        assert_eq!(body_json(response).await["error"], "request_timeout");
-
         let mut api = post(
             "/ui/api/mcp",
             "",
@@ -958,37 +1011,6 @@ mod tests {
         let response = app.clone().oneshot(api).await.unwrap();
         assert_eq!(response.status(), StatusCode::REQUEST_TIMEOUT);
         assert!(seen.lock().unwrap().is_empty());
-    }
-
-    #[tokio::test]
-    async fn webui_login_requires_json_within_the_size_limit() {
-        let (app, _) = app();
-        let response = app
-            .clone()
-            .oneshot(post(
-                "/ui/auth/login",
-                "username=testuser&password=testpass",
-                &[("content-type", "application/x-www-form-urlencoded")],
-            ))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
-        let huge = format!(
-            r#"{{"username":"testuser","password":"{}"}}"#,
-            "x".repeat(8192)
-        );
-        let response = app
-            .clone()
-            .oneshot(post("/ui/auth/login", &huge, &[]))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
-        let response = app
-            .clone()
-            .oneshot(post("/ui/auth/login", "not json", &[]))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
 
     // ── request guards ────────────────────────────────────────────────────
@@ -1029,16 +1051,6 @@ mod tests {
                 assert_eq!(body_json(response).await["error"], code, "{uri} {extra:?}");
             }
         }
-        let login = app
-            .clone()
-            .oneshot(post(
-                "/ui/auth/login",
-                r#"{"username":"testuser","password":"testpass"}"#,
-                &[("origin", "https://evil.example")],
-            ))
-            .await
-            .unwrap();
-        assert_eq!(login.status(), StatusCode::FORBIDDEN);
         let (_, state) = session_state(&app, &[("cookie", &signed.cookie)]).await;
         assert_eq!(
             state["authenticated"], true,
@@ -1080,7 +1092,6 @@ mod tests {
             ..credentials()
         };
         let (app, _) = app_with(&settings);
-        let login = r#"{"username":"testuser","password":"testpass"}"#;
         for host in [
             "agentic.lan:8190",
             "AGENTIC.lan",
@@ -1088,68 +1099,100 @@ mod tests {
             "127.0.0.1:8190",
             "[::1]:8190",
         ] {
-            let origin = format!("https://{host}");
             let response = app
                 .clone()
-                .oneshot(post(
-                    "/ui/auth/login",
-                    login,
-                    &[("host", host), ("origin", &origin)],
-                ))
+                .oneshot(get_with("/ui/auth/session", &[("host", host)]))
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::OK, "{host}");
         }
         for host in ["memcan.example:9999", "agentic.lan.evil.example"] {
-            let origin = format!("https://{host}");
             let response = app
                 .clone()
-                .oneshot(post(
-                    "/ui/auth/login",
-                    login,
-                    &[("host", host), ("origin", &origin)],
-                ))
+                .oneshot(get_with("/ui/auth/session", &[("host", host)]))
                 .await
                 .unwrap();
             assert_eq!(response.status(), StatusCode::FORBIDDEN, "{host}");
         }
+        let response = app
+            .oneshot(get_with(
+                "/ui/auth/github/login",
+                &[("host", "agentic.lan:8190")],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::FORBIDDEN,
+            "OAuth must start on the callback host"
+        );
     }
 
     #[tokio::test]
-    async fn webui_insecure_http_opt_in_uses_a_plain_cookie_and_accepts_http_origins() {
+    async fn webui_accepts_its_configured_public_host_without_an_extra_allowlist_entry() {
+        let settings = Settings {
+            webui_public_url: Some("https://memcan.example".into()),
+            ..credentials()
+        };
+        let app = mounted(&settings);
+        let host = [("host", "memcan.example")];
+        let response = app
+            .clone()
+            .oneshot(get_with("/ui/auth/github/login", &host))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
+        let response = app
+            .oneshot(get_with("/ui/auth/session", &host))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn webui_insecure_http_opt_in_uses_plain_cookies_and_accepts_http_origins() {
         let settings = Settings {
             webui_allow_insecure_http: true,
+            webui_public_url: Some("http://localhost:8190".into()),
             ..credentials()
         };
         let (app, _) = app_with(&settings);
         let response = app
             .clone()
+            .oneshot(get("/ui/auth/github/login"))
+            .await
+            .unwrap();
+        let oauth = set_cookie(&response);
+        assert!(oauth.starts_with("memcan_ui_oauth="));
+        assert!(oauth.contains("Path=/ui/auth/github; HttpOnly; SameSite=Lax"));
+        assert!(!oauth.contains("Secure"));
+        let signed = sign_in(&app).await;
+        assert!(signed.cookie.starts_with("memcan_ui="));
+        let response = app
+            .clone()
             .oneshot(post(
-                "/ui/auth/login",
-                r#"{"username":"testuser","password":"testpass"}"#,
-                &[("origin", "http://localhost:8190")],
+                "/ui/auth/activity",
+                "",
+                &[
+                    ("cookie", &signed.cookie),
+                    ("x-csrf-token", &signed.csrf),
+                    ("origin", "http://localhost:8190"),
+                ],
             ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        let cookie = set_cookie(&response);
-        let (pair, attributes) = cookie.split_once("; ").unwrap();
-        assert!(pair.starts_with("memcan_ui="));
-        assert_eq!(attributes, "Path=/ui; HttpOnly; SameSite=Strict");
-        assert_eq!(body_json(response).await["insecureHttpAllowed"], true);
-        let (_, state) = session_state(&app, &[]).await;
+        let (_, state) = session_state(&app, &[("cookie", &signed.cookie)]).await;
         assert_eq!(state["insecureHttpAllowed"], true);
-        let (_, state) = session_state(&app, &[("cookie", pair)]).await;
-        assert_eq!(state["authenticated"], true);
         let (_, state) = session_state(
             &app,
-            &[("cookie", &pair.replace("memcan_ui", "__Host-memcan_ui"))],
+            &[(
+                "cookie",
+                &signed.cookie.replace("memcan_ui", "__Host-memcan_ui"),
+            )],
         )
         .await;
-        assert_eq!(
-            state["authenticated"], false,
-            "only the configured cookie name"
-        );
+        assert_eq!(state["authenticated"], false);
     }
 
     #[tokio::test]

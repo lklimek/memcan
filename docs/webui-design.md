@@ -408,6 +408,9 @@ API gaps requiring server changes for a stronger guarantee; none is a P1 depende
 
 ## 12. Follow-up: authentication and authorization
 
+> This section records the pre-OAuth design. For the current GitHub sign-in flow and deployment
+> settings, see [Tasks web UI deployment](../README.md#read-only-tasks-web-ui).
+
 **Auth foundation implemented (viewer BFF); see “Implemented (2026-11-06)” at the end of this section for where the build deviates from this design.** Replace the two-credential flow with a UI login and server-side authorization. The browser must never receive `MEMCAN_API_KEY`. Scope: one MemCan instance and a small trusted operator group; no account self-registration or identity-management product. Agents keep their existing Bearer `/mcp` integration.
 
 ### Decision and alternatives

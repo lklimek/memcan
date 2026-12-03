@@ -228,7 +228,7 @@ function renderBanners() {
         'p',
         { class: 'banner warning', role: 'note' },
         el('strong', {}, 'Unencrypted connection. '),
-        'Your password and session can be intercepted. Use HTTPS or a localhost tunnel.',
+        'Your sign-in and session can be intercepted. Use HTTPS or a localhost tunnel.',
       ),
     );
   }
@@ -370,11 +370,7 @@ async function startSession(info) {
   renderConnection();
 }
 
-async function login(username, password) {
-  await startSession(await auth.login(username, password));
-}
-
-/** Ask the backend for the current session; valid proxy Basic credentials start one silently. */
+/** Ask the backend for the current browser session. */
 async function restoreSession() {
   const info = await auth.session();
   state.insecureHttpAllowed = info.insecureHttpAllowed === true;
@@ -403,8 +399,7 @@ async function handleAuthFailure(client, error) {
   if (state.client !== client) return;
   endSession();
   renderConnection();
-  // Re-bootstrap once per cause and interval: a stale CSRF token (another tab signed in again)
-  // picks up the current session, and an expired one renews when the browser still sends Basic.
+  // Another tab may have signed in again. Recover the current cookie and CSRF token once.
   const renewable = error.reason === 'session' || error.reason === 'token';
   if (renewable && Date.now() - state.lastRenew[error.reason] > RENEW_INTERVAL_MS) {
     state.lastRenew[error.reason] = Date.now();
@@ -433,13 +428,7 @@ async function signOut() {
   });
   endSession();
   renderConnection();
-  state.connectionNotice = {
-    kind: 'info',
-    text:
-      session.method === 'basic'
-        ? 'Signed out of this session. You signed in through the proxy’s Basic authentication, which this browser keeps until it closes: close the browser to sign out completely.'
-        : 'Signed out.',
-  };
+  state.connectionNotice = { kind: 'info', text: 'Signed out.' };
   navigate('/ui/login');
 }
 
@@ -523,7 +512,6 @@ function render() {
     connected: Boolean(state.client),
     signedIn: Boolean(state.client),
     httpsRequired: location.protocol === 'http:' && state.insecureHttpAllowed === false,
-    // On plain HTTP a password may only be offered once the server confirmed it accepts HTTP sign-in.
     signInUnchecked: location.protocol === 'http:' && state.insecureHttpAllowed === null,
     prefs,
     health: state.health,
@@ -532,7 +520,6 @@ function render() {
     navigate,
     announce,
     toast,
-    login,
     refreshHealth,
     every,
     takeNotice: () => {

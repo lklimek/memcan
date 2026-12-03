@@ -1,0 +1,419 @@
+//! GitHub OAuth web flow with a short-lived, browser-bound PKCE challenge.
+
+use std::collections::HashSet;
+
+use axum::extract::{Query, rejection::QueryRejection};
+use reqwest::{Client, Url, redirect::Policy};
+use serde::Deserialize;
+
+use super::*;
+
+const AUTHORIZATION_URL: &str = "https://github.com/login/oauth/authorize";
+const TOKEN_URL: &str = "https://github.com/login/oauth/access_token";
+const USER_URL: &str = "https://api.github.com/user";
+const CALLBACK_PATH: &str = "/ui/auth/github/callback";
+const LOGIN_PATH: &str = "/ui/login";
+const DEFAULT_TARGET: &str = "/ui/tasks";
+const OAUTH_TTL: Duration = Duration::from_secs(5 * 60);
+const MAX_PENDING: usize = 256;
+
+pub(in crate::ui) struct Github {
+    client: Client,
+    client_id: String,
+    client_secret: String,
+    callback: Url,
+    allowed_ids: HashSet<u64>,
+    pending: Mutex<HashMap<[u8; 32], PendingLogin>>,
+    token_url: Url,
+    user_url: Url,
+}
+
+struct PendingLogin {
+    verifier: String,
+    return_to: Option<String>,
+    previous_session: Option<[u8; 32]>,
+    expires: Instant,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(in crate::ui) enum ConfigError {
+    #[error(
+        "set MEMCAN_WEBUI_GITHUB_CLIENT_ID, MEMCAN_WEBUI_GITHUB_CLIENT_SECRET, MEMCAN_WEBUI_PUBLIC_URL and MEMCAN_WEBUI_GITHUB_ALLOWED_IDS"
+    )]
+    Required,
+    #[error(
+        "MEMCAN_WEBUI_PUBLIC_URL must be an HTTPS origin (HTTP requires MEMCAN_WEBUI_ALLOW_INSECURE_HTTP=true)"
+    )]
+    PublicUrl,
+    #[error(
+        "MEMCAN_WEBUI_GITHUB_ALLOWED_IDS must list distinct positive GitHub user IDs separated by commas"
+    )]
+    AllowedIds,
+    #[error("could not initialize the GitHub OAuth HTTP client")]
+    Client(#[from] reqwest::Error),
+    #[error("could not parse a built-in GitHub endpoint")]
+    Endpoint,
+}
+
+impl Github {
+    pub(in crate::ui) fn new(
+        client_id: Option<&str>,
+        client_secret: Option<&str>,
+        public_url: Option<&str>,
+        allowed_ids: Option<&str>,
+        allow_http: bool,
+    ) -> Result<Self, ConfigError> {
+        let non_empty = |s: &str| !s.trim().is_empty();
+        let client_id = client_id
+            .filter(|s| non_empty(s))
+            .ok_or(ConfigError::Required)?;
+        let client_secret = client_secret
+            .filter(|s| non_empty(s))
+            .ok_or(ConfigError::Required)?;
+        let raw_url = public_url.ok_or(ConfigError::Required)?;
+        let mut callback = Url::parse(raw_url).map_err(|_| ConfigError::PublicUrl)?;
+        if !(callback.scheme() == "https" || (allow_http && callback.scheme() == "http"))
+            || !callback.has_host()
+            || !callback.username().is_empty()
+            || callback.password().is_some()
+            || callback.path() != "/"
+            || callback.query().is_some()
+            || callback.fragment().is_some()
+            || raw_url.contains(['@', '\\'])
+        {
+            return Err(ConfigError::PublicUrl);
+        }
+        callback.set_path(CALLBACK_PATH);
+        let mut ids = HashSet::new();
+        for entry in allowed_ids.ok_or(ConfigError::Required)?.split(',') {
+            let id: u64 = entry.trim().parse().map_err(|_| ConfigError::AllowedIds)?;
+            if id == 0 || !ids.insert(id) {
+                return Err(ConfigError::AllowedIds);
+            }
+        }
+        Ok(Self {
+            client: Client::builder()
+                .user_agent("memcan")
+                .timeout(Duration::from_secs(15))
+                .redirect(Policy::none())
+                .build()?,
+            client_id: client_id.into(),
+            client_secret: client_secret.into(),
+            callback,
+            allowed_ids: ids,
+            pending: Mutex::default(),
+            token_url: Url::parse(TOKEN_URL).map_err(|_| ConfigError::Endpoint)?,
+            user_url: Url::parse(USER_URL).map_err(|_| ConfigError::Endpoint)?,
+        })
+    }
+
+    #[cfg(test)]
+    pub(in crate::ui) fn set_test_endpoints(&mut self, base: &str) {
+        let base = Url::parse(base).unwrap();
+        self.token_url = base.join("/login/oauth/access_token").unwrap();
+        self.user_url = base.join("/user").unwrap();
+    }
+
+    pub(in crate::ui) fn insecure_http(&self) -> bool {
+        self.callback.scheme() == "http"
+    }
+
+    pub(super) fn matches_host(&self, host: &str) -> bool {
+        host.eq_ignore_ascii_case(self.callback.authority())
+    }
+
+    fn check_host(&self, auth: &Auth, headers: &HeaderMap) -> Result<(), UiError> {
+        let host = headers
+            .get(header::HOST)
+            .and_then(|host| host.to_str().ok())
+            .unwrap_or_default();
+        if self.matches_host(host) {
+            Ok(())
+        } else {
+            Err(auth.reject_host(host))
+        }
+    }
+
+    fn cookie_name(&self) -> &'static str {
+        if self.insecure_http() {
+            "memcan_ui_oauth"
+        } else {
+            "__Host-memcan_ui_oauth"
+        }
+    }
+
+    fn cookie(&self, state: &str, max_age: u64) -> Result<HeaderValue, UiError> {
+        let path = if self.insecure_http() {
+            "Path=/ui/auth/github"
+        } else {
+            "Path=/; Secure"
+        };
+        Ok(HeaderValue::try_from(format!(
+            "{}={state}; {path}; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+            self.cookie_name()
+        ))?)
+    }
+
+    fn return_to(&self, value: &str) -> Option<String> {
+        if !value.starts_with("/ui/")
+            || value.len() > 2048
+            || value.contains('\\')
+            || value.bytes().any(|c| c.is_ascii_control() || c == b' ')
+        {
+            return None;
+        }
+        let url = self.callback.join(value).ok()?;
+        let path = value.split_once('?').map_or(value, |(path, _)| path);
+        (url.path() == path
+            && url.fragment().is_none()
+            && !matches!(path.trim_end_matches('/'), "/ui" | LOGIN_PATH)
+            && super::super::is_app_route(path))
+        .then(|| value.to_owned())
+    }
+
+    fn begin(
+        &self,
+        auth: &Auth,
+        headers: &HeaderMap,
+        return_to: Option<String>,
+    ) -> Result<Response, UiError> {
+        let state = random_token()?;
+        let verifier = random_token()?;
+        let challenge = URL_SAFE_NO_PAD.encode(digest(verifier.as_bytes()));
+        let mut authorize = Url::parse(AUTHORIZATION_URL).map_err(|_| UiError::Upstream)?;
+        authorize
+            .query_pairs_mut()
+            .append_pair("client_id", &self.client_id)
+            .append_pair("redirect_uri", self.callback.as_str())
+            .append_pair("state", &state)
+            .append_pair("code_challenge", &challenge)
+            .append_pair("code_challenge_method", "S256")
+            .append_pair("allow_signup", "false");
+
+        let now = Instant::now();
+        let cookie = self.cookie(&state, OAUTH_TTL.as_secs())?;
+        let key = digest(state.as_bytes());
+        let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        pending.retain(|_, flow| flow.expires > now);
+        if let Some(old) = read_cookie(headers, self.cookie_name()) {
+            pending.remove(&digest(old.as_bytes()));
+        }
+        if pending.len() >= MAX_PENDING {
+            return Err(UiError::Busy);
+        }
+        pending.insert(
+            key,
+            PendingLogin {
+                verifier,
+                return_to,
+                previous_session: auth.session_id(headers).map(|id| digest(id.as_bytes())),
+                expires: now + OAUTH_TTL,
+            },
+        );
+        Ok(redirect(authorize.as_str(), [cookie]))
+    }
+
+    fn take(&self, state: &str) -> Option<PendingLogin> {
+        self.pending
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .remove(&digest(state.as_bytes()))
+            .filter(|flow| flow.expires > Instant::now())
+    }
+
+    async fn identity(&self, code: &str, verifier: &str) -> Result<GithubUser, SignInError> {
+        let token: Token = self
+            .client
+            .post(self.token_url.clone())
+            .header(header::ACCEPT, "application/json")
+            .form(&[
+                ("client_id", self.client_id.as_str()),
+                ("client_secret", self.client_secret.as_str()),
+                ("code", code),
+                ("redirect_uri", self.callback.as_str()),
+                ("code_verifier", verifier),
+            ])
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        let access_token = token
+            .access_token
+            .filter(|s| !s.is_empty())
+            .filter(|_| token.error.is_none())
+            .ok_or(SignInError::Token)?;
+        let user: GithubUser = self
+            .client
+            .get(self.user_url.clone())
+            .header(header::ACCEPT, "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .bearer_auth(access_token)
+            .send()
+            .await?
+            .error_for_status()?
+            .json()
+            .await?;
+        if !self.allowed_ids.contains(&user.id) {
+            return Err(SignInError::NotAllowed { github_id: user.id });
+        }
+        Ok(user)
+    }
+
+    fn failure(&self, auth: &Auth, error: SignInError, return_to: Option<&str>) -> String {
+        let code = match error {
+            SignInError::State => {
+                if let Some(suppressed) = auth.rejections.note(Rejection::OAuthState) {
+                    warn!(
+                        suppressed_since_last_warning = suppressed,
+                        "web UI GitHub callback rejected: missing, expired or unbound OAuth state"
+                    );
+                }
+                "state_mismatch"
+            }
+            SignInError::NotAllowed { github_id } => {
+                warn!(
+                    github_id,
+                    "web UI rejected a GitHub account outside the allowlist"
+                );
+                "login_not_allowed"
+            }
+            SignInError::Cancelled => "login_cancelled",
+            SignInError::Http(_) | SignInError::Token | SignInError::Callback => {
+                warn!(error = %error, "web UI could not verify the GitHub sign-in");
+                "oauth_failed"
+            }
+        };
+        let mut url = self.callback.clone();
+        {
+            let mut query = url.query_pairs_mut();
+            query.append_pair("login_error", code);
+            if let Some(target) = return_to {
+                query.append_pair("returnTo", target);
+            }
+        }
+        format!("{LOGIN_PATH}?{}", url.query().unwrap_or_default())
+    }
+}
+
+#[derive(Debug, thiserror::Error)]
+enum SignInError {
+    #[error("the OAuth state is missing, unbound, expired or already used")]
+    State,
+    #[error("GitHub sign-in was cancelled")]
+    Cancelled,
+    #[error("GitHub sent an incomplete or unsuccessful callback")]
+    Callback,
+    #[error("the GitHub account is outside the configured allowlist")]
+    NotAllowed { github_id: u64 },
+    #[error("the request to GitHub failed")]
+    Http(#[from] reqwest::Error),
+    #[error("GitHub did not issue an access token")]
+    Token,
+}
+
+#[derive(Deserialize)]
+struct Token {
+    access_token: Option<String>,
+    error: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct GithubUser {
+    id: u64,
+    login: String,
+}
+
+#[derive(Deserialize)]
+pub(in crate::ui) struct LoginQuery {
+    #[serde(rename = "returnTo")]
+    return_to: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(in crate::ui) struct CallbackQuery {
+    code: Option<String>,
+    state: Option<String>,
+    error: Option<String>,
+}
+
+fn redirect(location: &str, cookies: impl IntoIterator<Item = HeaderValue>) -> Response {
+    let mut response = (StatusCode::FOUND, [(header::LOCATION, location)]).into_response();
+    for cookie in cookies {
+        response.headers_mut().append(header::SET_COOKIE, cookie);
+    }
+    response
+}
+
+pub(in crate::ui) async fn login(
+    State(state): State<Arc<UiState>>,
+    headers: HeaderMap,
+    Query(query): Query<LoginQuery>,
+) -> Result<Response, UiError> {
+    let auth = &state.auth;
+    auth.github.check_host(auth, &headers)?;
+    auth.check_fetch_site(&headers)?;
+    let return_to = query
+        .return_to
+        .and_then(|target| auth.github.return_to(&target));
+    auth.github.begin(auth, &headers, return_to)
+}
+
+pub(in crate::ui) async fn callback(
+    State(state): State<Arc<UiState>>,
+    headers: HeaderMap,
+    query: Result<Query<CallbackQuery>, QueryRejection>,
+) -> Result<Response, UiError> {
+    let auth = &state.auth;
+    let github = &auth.github;
+    github.check_host(auth, &headers)?;
+
+    let bound = query.ok().and_then(|Query(query)| {
+        let sent = query.state.as_deref()?;
+        let cookie = read_cookie(&headers, github.cookie_name())?;
+        bool::from(cookie.as_bytes().ct_eq(sent.as_bytes())).then_some(query)
+    });
+    let Some(CallbackQuery {
+        state: Some(state),
+        code,
+        error,
+    }) = bound
+    else {
+        return Ok(redirect(
+            &github.failure(auth, SignInError::State, None),
+            [],
+        ));
+    };
+    let clear = github.cookie("", 0)?;
+    let Some(PendingLogin {
+        verifier,
+        return_to,
+        previous_session,
+        ..
+    }) = github.take(&state)
+    else {
+        return Ok(redirect(
+            &github.failure(auth, SignInError::State, None),
+            [clear],
+        ));
+    };
+    let identity = match (error, code) {
+        (None, Some(code)) if !code.is_empty() => github.identity(&code, &verifier).await,
+        (Some(error), _) if error == "access_denied" => Err(SignInError::Cancelled),
+        _ => Err(SignInError::Callback),
+    };
+    match identity {
+        Ok(user) => {
+            let cookie = auth.session_cookie(&user.login, previous_session)?;
+            info!(github_id = user.id, login = %user.login, "web UI GitHub session started");
+            Ok(redirect(
+                return_to.as_deref().unwrap_or(DEFAULT_TARGET),
+                [clear, cookie],
+            ))
+        }
+        Err(error) => Ok(redirect(
+            &github.failure(auth, error, return_to.as_deref()),
+            [clear],
+        )),
+    }
+}

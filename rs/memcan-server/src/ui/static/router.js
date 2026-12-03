@@ -175,7 +175,7 @@ export function builtInView(name, current) {
 
 /** Accept only a same-origin path to a known UI route (never the sign-in page itself). */
 export function safeReturnTo(value) {
-  if (typeof value !== 'string' || !value.startsWith('/ui/') || value.includes('\\')) return null;
+  if (typeof value !== 'string' || value.length > 2048 || !value.startsWith('/ui/') || value.includes('\\')) return null;
   let url;
   try {
     url = new URL(value, 'http://memcan.invalid');
