@@ -1116,16 +1116,20 @@ pub(crate) mod tests {
         }
         let response = app
             .oneshot(get_with(
-                "/ui/auth/github/login",
-                &[("host", "agentic.lan:8190")],
+                "/ui/auth/github/login?returnTo=%2Fui%2Ftasks%2Fabc",
+                &[
+                    ("host", "agentic.lan:8190"),
+                    ("sec-fetch-site", "same-origin"),
+                ],
             ))
             .await
             .unwrap();
+        assert_eq!(response.status(), StatusCode::FOUND);
         assert_eq!(
-            response.status(),
-            StatusCode::FORBIDDEN,
-            "OAuth must start on the callback host"
+            response.headers()[header::LOCATION],
+            format!("{ORIGIN}/ui/login?returnTo=%2Fui%2Ftasks%2Fabc")
         );
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
     }
 
     #[tokio::test]
@@ -1138,7 +1142,10 @@ pub(crate) mod tests {
         let host = [("host", "memcan.example")];
         let response = app
             .clone()
-            .oneshot(get_with("/ui/auth/github/login", &host))
+            .oneshot(get_with(
+                "/ui/auth/github/login",
+                &[host[0], ("sec-fetch-site", "none")],
+            ))
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::FOUND);

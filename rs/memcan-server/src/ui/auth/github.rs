@@ -122,18 +122,6 @@ impl Github {
         host.eq_ignore_ascii_case(self.callback.authority())
     }
 
-    fn check_host(&self, auth: &Auth, headers: &HeaderMap) -> Result<(), UiError> {
-        let host = headers
-            .get(header::HOST)
-            .and_then(|host| host.to_str().ok())
-            .unwrap_or_default();
-        if self.matches_host(host) {
-            Ok(())
-        } else {
-            Err(auth.reject_host(host))
-        }
-    }
-
     fn cookie_name(&self) -> &'static str {
         if self.insecure_http() {
             "memcan_ui_oauth"
@@ -175,7 +163,7 @@ impl Github {
         &self,
         auth: &Auth,
         headers: &HeaderMap,
-        return_to: Option<String>,
+        return_to: Option<&str>,
     ) -> Result<Response, UiError> {
         let state = random_token()?;
         let verifier = random_token()?;
@@ -205,7 +193,7 @@ impl Github {
             key,
             PendingLogin {
                 verifier,
-                return_to,
+                return_to: return_to.map(str::to_owned),
                 previous_session: auth.session_id(headers).map(|id| digest(id.as_bytes())),
                 expires: now + OAUTH_TTL,
             },
@@ -284,15 +272,23 @@ impl Github {
                 "oauth_failed"
             }
         };
+        let url = self.login_page(Some(code), return_to);
+        format!("{LOGIN_PATH}?{}", url.query().unwrap_or_default())
+    }
+
+    fn login_page(&self, error: Option<&str>, return_to: Option<&str>) -> Url {
         let mut url = self.callback.clone();
-        {
+        url.set_path(LOGIN_PATH);
+        if error.is_some() || return_to.is_some() {
             let mut query = url.query_pairs_mut();
-            query.append_pair("login_error", code);
+            if let Some(code) = error {
+                query.append_pair("login_error", code);
+            }
             if let Some(target) = return_to {
                 query.append_pair("returnTo", target);
             }
         }
-        format!("{LOGIN_PATH}?{}", url.query().unwrap_or_default())
+        url
     }
 }
 
@@ -351,12 +347,30 @@ pub(in crate::ui) async fn login(
     Query(query): Query<LoginQuery>,
 ) -> Result<Response, UiError> {
     let auth = &state.auth;
-    auth.github.check_host(auth, &headers)?;
-    auth.check_fetch_site(&headers)?;
-    let return_to = query
-        .return_to
-        .and_then(|target| auth.github.return_to(&target));
-    auth.github.begin(auth, &headers, return_to)
+    let github = &auth.github;
+    auth.check_host(&headers)?;
+    if headers
+        .get("sec-fetch-site")
+        .is_none_or(|value| value != "none")
+    {
+        auth.check_fetch_site(&headers)?;
+    }
+    let return_to = query.return_to.and_then(|target| github.return_to(&target));
+    if !github.matches_host(request_host(&headers)) {
+        return Ok(redirect(
+            github.login_page(None, return_to.as_deref()).as_str(),
+            [],
+        ));
+    }
+    match github.begin(auth, &headers, return_to.as_deref()) {
+        Err(UiError::Busy) => Ok(redirect(
+            github
+                .login_page(Some("login_busy"), return_to.as_deref())
+                .as_str(),
+            [],
+        )),
+        result => result,
+    }
 }
 
 pub(in crate::ui) async fn callback(
@@ -366,7 +380,10 @@ pub(in crate::ui) async fn callback(
 ) -> Result<Response, UiError> {
     let auth = &state.auth;
     let github = &auth.github;
-    github.check_host(auth, &headers)?;
+    let host = request_host(&headers);
+    if !github.matches_host(host) {
+        return Err(auth.reject_host(host));
+    }
 
     let bound = query.ok().and_then(|Query(query)| {
         let sent = query.state.as_deref()?;

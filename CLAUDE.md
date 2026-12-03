@@ -263,9 +263,12 @@ JavaScript SPA whose public shell and assets carry no data.
   filter), `list_collections` and `get_queue_status`. It dispatches in-process through
   `ui_mcp_dispatch` in `serve.rs`. Agents use the separate `/mcp` Bearer-auth flow.
 - UI backend routes accept the configured public host, loopback and `MEMCAN_ALLOWED_HOSTS`.
-  OAuth routes require the public host and port. UI POSTs check Fetch Metadata and the same origin. Forwarding headers are ignored.
-- `/ui/api/mcp` honours `MEMCAN_BODY_READ_TIMEOUT`. Security events include the request path and
-  method in the `webui` span. Keep OAuth callback query strings out of proxy access logs.
+  OAuth callbacks require the public host and port. Opening sign-in on an allowed alias takes the
+  browser to the public sign-in page. UI POSTs check Fetch Metadata and the same origin.
+  Forwarding headers are ignored.
+- `/ui/api/mcp` honours `MEMCAN_BODY_READ_TIMEOUT`. The `webui` span records method and path.
+  Sign-in and sign-out are logged at info level. A denied GitHub account is logged by ID, and
+  warnings for rejected OAuth state are rate-limited. Keep callback query strings out of proxy logs.
 
 The bundled Docker Compose entrypoint is plain HTTP and does not provide TLS. Its `/ui*` routers
 skip the Bearer middleware but keep `TRAEFIK_IP_ALLOWLIST` and per-client-IP `ratelimit`

@@ -37,7 +37,7 @@ const insecureHttp = location.protocol === 'http:' && !LOOPBACK.test(location.ho
 const auth = createAuth();
 
 const state = {
-  /** Signed-in principal from the backend (`username`, `role`, `method`, `csrfToken`), or null. */
+  /** Signed-in principal from the backend (`username`, `role`, `csrfToken`), or null. */
   session: null,
   /** Whether the server accepts sign-in over plain HTTP; null until a bootstrap succeeds. */
   insecureHttpAllowed: null,

@@ -369,10 +369,7 @@ impl Auth {
     /// Accept the configured OAuth host, loopback and hosts listed in `MEMCAN_ALLOWED_HOSTS`.
     /// An entry without a port matches any port.
     pub(super) fn check_host(&self, headers: &HeaderMap) -> Result<(), UiError> {
-        let host = headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
+        let host = request_host(headers);
         let Some((name, port)) = split_host(host) else {
             return Err(self.reject_host(host));
         };
@@ -398,10 +395,7 @@ impl Auth {
     pub(super) fn check_post(&self, headers: &HeaderMap) -> Result<(), UiError> {
         self.check_host(headers)?;
         self.check_fetch_site(headers)?;
-        let host = headers
-            .get(header::HOST)
-            .and_then(|value| value.to_str().ok())
-            .unwrap_or_default();
+        let host = request_host(headers);
         let origin = headers
             .get(header::ORIGIN)
             .and_then(|value| value.to_str().ok())
@@ -463,6 +457,13 @@ fn read_cookie<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
         .filter_map(|pair| pair.trim().split_once('='))
         .find(|(key, value)| *key == name && !value.is_empty())
         .map(|(_, value)| value)
+}
+
+fn request_host(headers: &HeaderMap) -> &str {
+    headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default()
 }
 
 /// Split `host[:port]` or `[v6][:port]` (bare IPv6 has no port).

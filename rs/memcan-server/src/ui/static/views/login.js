@@ -7,6 +7,7 @@ const LOGIN_ERRORS = new Map([
   ['login_not_allowed', 'This GitHub account is not allowed to sign in.'],
   ['login_cancelled', 'GitHub sign-in was cancelled.'],
   ['oauth_failed', 'GitHub sign-in failed. Try again.'],
+  ['login_busy', 'The server is handling too many sign-in requests. Try again shortly.'],
 ]);
 
 function describeTarget(returnTo) {
