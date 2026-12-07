@@ -297,7 +297,6 @@ impl SessionStore {
 pub(super) struct Auth {
     github: Github,
     role: Role,
-    insecure_http: bool,
     allowed_hosts: Vec<String>,
     sessions: SessionStore,
     rejections: RejectionLog,
@@ -312,7 +311,6 @@ impl Auth {
         absolute: Duration,
     ) -> Self {
         Self {
-            insecure_http: github.insecure_http(),
             github,
             role,
             allowed_hosts: allowed_hosts.to_vec(),
@@ -331,7 +329,7 @@ impl Auth {
     }
 
     fn cookie_name(&self) -> &'static str {
-        if self.insecure_http {
+        if self.github.insecure_http() {
             INSECURE_COOKIE
         } else {
             SECURE_COOKIE
@@ -340,7 +338,7 @@ impl Auth {
 
     fn cookie(&self, value: &str, clear: bool) -> Result<HeaderValue, UiError> {
         // `__Host-` requires `Secure` and `Path=/`; the plain-HTTP cookie can stay under /ui.
-        let attributes = if self.insecure_http {
+        let attributes = if self.github.insecure_http() {
             "Path=/ui; HttpOnly; SameSite=Strict"
         } else {
             "Path=/; HttpOnly; Secure; SameSite=Strict"
@@ -404,16 +402,16 @@ impl Auth {
             origin
                 .strip_prefix(scheme)
                 .and_then(|rest| rest.strip_prefix("://"))
-                .is_some_and(|authority| authority.eq_ignore_ascii_case(host))
+                .is_some_and(|authority| same_authority(authority, host, scheme))
         };
-        if same_origin("https") || (self.insecure_http && same_origin("http")) {
+        if same_origin("https") || (self.github.insecure_http() && same_origin("http")) {
             Ok(())
         } else {
             if let Some(suppressed) = self.rejections.note(Rejection::Origin) {
                 warn!(
                     origin = ?clip(origin),
                     host = ?clip(host),
-                    insecure_http_allowed = self.insecure_http,
+                    insecure_http_allowed = self.github.insecure_http(),
                     suppressed_since_last_warning = suppressed,
                     "web UI request rejected: Origin is missing or not this Host (http:// origins need MEMCAN_WEBUI_ALLOW_INSECURE_HTTP=true)"
                 );
@@ -430,7 +428,8 @@ impl Auth {
             "csrfToken": view.csrf,
             "idleExpiresIn": view.idle_expires_in.as_secs(),
             "absoluteExpiresIn": view.absolute_expires_in.as_secs(),
-            "insecureHttpAllowed": self.insecure_http,
+            "insecureHttpAllowed": self.github.insecure_http(),
+            "publicOrigin": self.github.public_origin(),
         }))
         .into_response()
     }
@@ -482,6 +481,17 @@ fn split_host(value: &str) -> Option<(&str, Option<&str>)> {
         Some((name, port)) => (name, Some(port)),
         None => (value, None),
     })
+}
+
+/// Compare HTTP authorities without changing the spelling or bracket rules of the host.
+fn same_authority(left: &str, right: &str, scheme: &str) -> bool {
+    let (Some((a, a_port)), Some((b, b_port))) = (split_host(left), split_host(right)) else {
+        return false;
+    };
+    let default = if scheme == "https" { "443" } else { "80" };
+    left.starts_with('[') == right.starts_with('[')
+        && a.eq_ignore_ascii_case(b)
+        && a_port.unwrap_or(default) == b_port.unwrap_or(default)
 }
 
 impl Auth {
@@ -601,7 +611,8 @@ pub(super) async fn session(
     }
     Ok(Json(json!({
         "authenticated": false,
-        "insecureHttpAllowed": auth.insecure_http,
+        "insecureHttpAllowed": auth.github.insecure_http(),
+        "publicOrigin": auth.github.public_origin(),
     }))
     .into_response())
 }

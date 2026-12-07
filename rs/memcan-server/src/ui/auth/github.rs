@@ -135,8 +135,12 @@ impl Github {
         self.callback.scheme() == "http"
     }
 
+    pub(super) fn public_origin(&self) -> String {
+        self.callback.origin().ascii_serialization()
+    }
+
     pub(super) fn matches_host(&self, host: &str) -> bool {
-        host.eq_ignore_ascii_case(self.callback.authority())
+        same_authority(host, self.callback.authority(), self.callback.scheme())
     }
 
     fn cookie_name(&self) -> &'static str {
@@ -147,14 +151,14 @@ impl Github {
         }
     }
 
-    fn cookie(&self, state: &str, max_age: u64) -> Result<HeaderValue, UiError> {
+    fn cookie(&self, binding: &str, max_age: u64) -> Result<HeaderValue, UiError> {
         let path = if self.insecure_http() {
             "Path=/ui/auth/github"
         } else {
             "Path=/; Secure"
         };
         Ok(HeaderValue::try_from(format!(
-            "{}={state}; {path}; HttpOnly; SameSite=Lax; Max-Age={max_age}",
+            "{}={binding}; {path}; HttpOnly; SameSite=Lax; Max-Age={max_age}",
             self.cookie_name()
         ))?)
     }
@@ -182,7 +186,10 @@ impl Github {
         headers: &HeaderMap,
         return_to: Option<&str>,
     ) -> Result<Response, UiError> {
-        let state = random_token()?;
+        let binding = random_token()?;
+        // Only the browser has the preimage of the public OAuth state.
+        let key = digest(binding.as_bytes());
+        let state = URL_SAFE_NO_PAD.encode(key);
         let verifier = random_token()?;
         let challenge = URL_SAFE_NO_PAD.encode(digest(verifier.as_bytes()));
         let mut authorize = Url::parse(AUTHORIZATION_URL).map_err(|_| UiError::Upstream)?;
@@ -196,8 +203,7 @@ impl Github {
             .append_pair("allow_signup", "false");
 
         let now = Instant::now();
-        let cookie = self.cookie(&state, OAUTH_TTL.as_secs())?;
-        let key = digest(state.as_bytes());
+        let cookie = self.cookie(&binding, OAUTH_TTL.as_secs())?;
         let mut pending = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
         pending.retain(|_, flow| flow.expires > now);
         if let Some(old) = read_cookie(headers, self.cookie_name()) {
@@ -218,11 +224,11 @@ impl Github {
         Ok(redirect(authorize.as_str(), [cookie]))
     }
 
-    fn take(&self, state: &str) -> Option<PendingLogin> {
+    fn take(&self, key: &[u8; 32]) -> Option<PendingLogin> {
         self.pending
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .remove(&digest(state.as_bytes()))
+            .remove(key)
             .filter(|flow| flow.expires > Instant::now())
     }
 
@@ -243,11 +249,13 @@ impl Github {
             .error_for_status()?
             .json()
             .await?;
+        if let Some(error) = token.error.as_deref() {
+            return Err(SignInError::Token(provider_error(Some(error))));
+        }
         let access_token = token
             .access_token
             .filter(|s| !s.is_empty())
-            .filter(|_| token.error.is_none())
-            .ok_or(SignInError::Token)?;
+            .ok_or(SignInError::Token("missing_access_token"))?;
         let user: GithubUser = self
             .client
             .get(self.user_url.clone())
@@ -287,8 +295,27 @@ impl Github {
                 "login_not_allowed"
             }
             SignInError::Cancelled => "login_cancelled",
-            SignInError::Http(_) | SignInError::Token | SignInError::Callback => {
-                warn!(error = %error, "web UI could not verify the GitHub sign-in");
+            SignInError::Http(source) => {
+                let reason = if source.is_timeout() {
+                    "timeout"
+                } else if source.is_connect() {
+                    "connection"
+                } else if source.is_decode() {
+                    "decode"
+                } else if source.is_status() {
+                    "http_status"
+                } else {
+                    "request"
+                };
+                warn!(
+                    reason,
+                    status = source.status().map(|s| s.as_u16()),
+                    "web UI GitHub identity request failed"
+                );
+                "oauth_failed"
+            }
+            SignInError::Token(reason) | SignInError::Callback(reason) => {
+                warn!(reason, error = %error, "web UI could not verify the GitHub sign-in");
                 "oauth_failed"
             }
         };
@@ -319,13 +346,25 @@ enum SignInError {
     #[error("GitHub sign-in was cancelled")]
     Cancelled,
     #[error("GitHub sent an incomplete or unsuccessful callback")]
-    Callback,
+    Callback(&'static str),
     #[error("the GitHub account is outside the configured allowlist")]
     NotAllowed { github_id: u64 },
     #[error("the request to GitHub failed")]
     Http(#[from] reqwest::Error),
     #[error("GitHub did not issue an access token")]
-    Token,
+    Token(&'static str),
+}
+
+// Only fixed categories may reach logs; callback and token response strings are untrusted.
+fn provider_error(error: Option<&str>) -> &'static str {
+    match error {
+        Some("incorrect_client_credentials") => "incorrect_client_credentials",
+        Some("redirect_uri_mismatch") => "redirect_uri_mismatch",
+        Some("bad_verification_code") => "bad_verification_code",
+        Some("application_suspended") => "application_suspended",
+        Some(_) => "provider_error",
+        None => "incomplete_callback",
+    }
 }
 
 #[derive(Deserialize)]
@@ -408,14 +447,11 @@ pub(in crate::ui) async fn callback(
     let bound = query.ok().and_then(|Query(query)| {
         let sent = query.state.as_deref()?;
         let cookie = read_cookie(&headers, github.cookie_name())?;
-        bool::from(cookie.as_bytes().ct_eq(sent.as_bytes())).then_some(query)
+        let key = digest(cookie.as_bytes());
+        let expected = URL_SAFE_NO_PAD.encode(key);
+        bool::from(expected.as_bytes().ct_eq(sent.as_bytes())).then_some((key, query))
     });
-    let Some(CallbackQuery {
-        state: Some(state),
-        code,
-        error,
-    }) = bound
-    else {
+    let Some((key, CallbackQuery { code, error, .. })) = bound else {
         return Ok(redirect(
             &github.failure(auth, SignInError::State, None),
             [],
@@ -427,7 +463,7 @@ pub(in crate::ui) async fn callback(
         return_to,
         previous_session,
         ..
-    }) = github.take(&state)
+    }) = github.take(&key)
     else {
         return Ok(redirect(
             &github.failure(auth, SignInError::State, None),
@@ -437,7 +473,7 @@ pub(in crate::ui) async fn callback(
     let identity = match (error, code) {
         (None, Some(code)) if !code.is_empty() => github.identity(&code, &verifier).await,
         (Some(error), _) if error == "access_denied" => Err(SignInError::Cancelled),
-        _ => Err(SignInError::Callback),
+        (error, _) => Err(SignInError::Callback(provider_error(error.as_deref()))),
     };
     match identity {
         Ok(user) => {

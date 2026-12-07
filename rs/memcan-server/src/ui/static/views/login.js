@@ -29,21 +29,20 @@ export function render(main, ctx) {
   append(main, el('h1', { tabindex: '-1' }, 'Sign in to MemCan'));
   if (notice) append(main, el('p', { class: notice.kind === 'error' ? 'banner warning' : 'banner', role: 'status' }, notice.text));
 
-  if (ctx.httpsRequired) {
-    append(
-      main,
-      el(
-        'div',
-        { class: 'panel' },
-        el('h2', {}, 'HTTPS required'),
-        el('p', {}, 'Open MemCan at its configured HTTPS address to sign in.'),
-      ),
-    );
+  if (ctx.logoutStatus) {
+    if (ctx.logoutStatus === 'pending') {
+      append(main, el('p', { role: 'status' }, 'Signing out…'));
+    } else {
+      append(main,
+        el('p', { role: 'alert' }, 'Sign-out could not be confirmed. Your session may still be active.'),
+        el('button', { type: 'button', class: 'button primary', onclick: ctx.retryLogout }, 'Retry sign-out'),
+      );
+    }
     ctx.focusHeading();
     return {};
   }
 
-  if (ctx.signInUnchecked) {
+  if (!ctx.publicOrigin) {
     append(
       main,
       el(
@@ -54,6 +53,14 @@ export function render(main, ctx) {
         el('p', {}, el('button', { type: 'button', class: 'button primary', onclick: () => location.reload() }, 'Reload')),
       ),
     );
+    ctx.focusHeading();
+    return {};
+  }
+
+  if (ctx.publicOrigin !== location.origin) {
+    const url = new URL('/ui/login', ctx.publicOrigin);
+    if (returnTo) url.searchParams.set('returnTo', returnTo);
+    append(main, el('a', { class: 'button primary', href: url.href }, 'Continue to MemCan sign-in'));
     ctx.focusHeading();
     return {};
   }

@@ -385,8 +385,20 @@ await signIn(page);
 await page.waitForURL(/\/ui\/tasks\?priority=high/);
 await page.getByText('scan complete').waitFor();
 
-step('sign out revokes the session and clears data; health-only dashboard still works');
+step('an unconfirmed sign-out hides tasks and offers a retry');
+const logout = '**/ui/auth/logout';
+await page.route(logout, (route) => route.fulfill({ status: 503 }));
 await page.getByRole('button', { name: 'Sign out' }).click();
+await page.getByRole('button', { name: 'Retry sign-out' }).waitFor();
+assert.equal(await page.getByText('Signed out.', { exact: true }).count(), 0);
+assert.equal(await page.getByText('scan complete').count(), 0);
+await page.reload();
+await page.getByRole('button', { name: 'Sign out' }).click();
+await page.getByRole('button', { name: 'Retry sign-out' }).waitFor();
+await page.unroute(logout);
+await page.getByRole('button', { name: 'Retry sign-out' }).click();
+
+step('confirmed sign-out clears data; health-only dashboard still works');
 await page.getByText('Signed out.', { exact: true }).waitFor();
 const storage = await page.evaluate(() => ({ local: { ...localStorage }, session: { ...sessionStorage }, cookie: document.cookie }));
 assert.deepEqual(storage.session, {});

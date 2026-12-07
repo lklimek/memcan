@@ -743,7 +743,7 @@ pub(crate) mod tests {
             assert!(response.headers().get(header::SET_COOKIE).is_none());
             assert_eq!(
                 body,
-                json!({"authenticated": false, "insecureHttpAllowed": false})
+                json!({"authenticated": false, "insecureHttpAllowed": false, "publicOrigin": ORIGIN})
             );
         }
     }
@@ -810,7 +810,7 @@ pub(crate) mod tests {
         );
         assert!(!pairs.contains_key("client_secret"));
         let cookie = cookie_pair(&set_cookie(&response));
-        assert_eq!(cookie.split_once('=').unwrap().1, pairs["state"]);
+        assert!(cookie.split_once('=').unwrap().1 != pairs["state"]);
         OAuthStart {
             state: pairs["state"].to_string(),
             challenge: pairs["code_challenge"].to_string(),
@@ -908,6 +908,20 @@ pub(crate) mod tests {
         let (_, prior) = session_state(&app, &[("cookie", &old_cookie)]).await;
         assert_eq!(prior["authenticated"], true);
 
+        let alias = app
+            .clone()
+            .oneshot(get_with(
+                &format!(
+                    "/ui/auth/github/callback?code=github-code&state={}",
+                    started.state
+                ),
+                &[("host", "127.0.0.1:8190"), ("cookie", &started.cookie)],
+            ))
+            .await
+            .unwrap();
+        assert_eq!(alias.status(), StatusCode::FORBIDDEN);
+        assert!(alias.headers().get(header::SET_COOKIE).is_none());
+
         let response = finish_oauth(&app, &started, &started.cookie).await;
         assert_eq!(response.status(), StatusCode::FOUND);
         assert_eq!(response.headers()[header::LOCATION], target);
@@ -973,6 +987,51 @@ pub(crate) mod tests {
         assert!(set_cookie(&response).starts_with("__Host-memcan_ui_oauth=;"));
         token.assert_async().await;
         user.assert_async().await;
+    }
+
+    #[tokio::test]
+    async fn webui_oauth_provider_failures_clear_the_pending_cookie_and_keep_the_task() {
+        for (token_status, token_body, user_reply) in [
+            (400, "", None),
+            (200, r#"{"error":"incorrect_client_credentials"}"#, None),
+            (200, "invalid response", None),
+            (200, r#"{"access_token":"test"}"#, Some((503, ""))),
+            (200, r#"{"access_token":"test"}"#, Some((200, "{}"))),
+        ] {
+            let mut github = mockito::Server::new_async().await;
+            let (app, _) = oauth_app(&github);
+            let token = github
+                .mock("POST", "/login/oauth/access_token")
+                .with_status(token_status)
+                .with_body(token_body)
+                .create_async()
+                .await;
+            let (user_status, user_body) = user_reply.unwrap_or((200, ""));
+            let user = github
+                .mock("GET", "/user")
+                .with_status(user_status)
+                .with_body(user_body)
+                .expect(usize::from(user_reply.is_some()))
+                .create_async()
+                .await;
+            let started = start_oauth(&app, "/ui/tasks/abc", "").await;
+            let response = finish_oauth(&app, &started, &started.cookie).await;
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                "/ui/login?login_error=oauth_failed&returnTo=%2Fui%2Ftasks%2Fabc"
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .count(),
+                1
+            );
+            assert!(set_cookie(&response).starts_with("__Host-memcan_ui_oauth=;"));
+            token.assert_async().await;
+            user.assert_async().await;
+        }
     }
 
     #[tokio::test(start_paused = true)]
@@ -1201,6 +1260,69 @@ pub(crate) mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn webui_default_ports_identify_the_same_origin_for_login_callback_and_logout() {
+        for (scheme, port) in [("https", "443"), ("http", "80")] {
+            let origin = format!("{scheme}://memcan.example");
+            let host_port = format!("memcan.example:{port}");
+            let app = mounted(&Settings {
+                webui_public_url: Some(origin.clone()),
+                webui_allow_insecure_http: scheme == "http",
+                ..credentials()
+            });
+            for (host, source) in [
+                (host_port.as_str(), origin.clone()),
+                ("memcan.example", format!("{origin}:{port}")),
+            ] {
+                let headers = [("host", host)];
+                let response = app
+                    .clone()
+                    .oneshot(get_with("/ui/auth/github/login", &headers))
+                    .await
+                    .unwrap();
+                assert!(set_cookie(&response).contains("memcan_ui_oauth="));
+                let response = app
+                    .clone()
+                    .oneshot(get_with("/ui/auth/github/callback", &headers))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::FOUND);
+                let response = app
+                    .clone()
+                    .oneshot(post(
+                        "/ui/auth/logout",
+                        "",
+                        &[("host", host), ("origin", &source)],
+                    ))
+                    .await
+                    .unwrap();
+                assert_eq!(response.status(), StatusCode::NO_CONTENT);
+            }
+            let response = app
+                .clone()
+                .oneshot(post(
+                    "/ui/auth/logout",
+                    "",
+                    &[
+                        ("host", "memcan.example"),
+                        ("origin", &format!("{origin}:8190")),
+                    ],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        }
+    }
+
+    #[tokio::test]
+    async fn webui_signed_out_alias_receives_the_configured_login_origin() {
+        let (app, _) = app();
+        let (response, body) = session_state(&app, &[("host", "127.0.0.1:8190")]).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        assert_eq!(body["publicOrigin"], ORIGIN);
     }
 
     #[tokio::test]

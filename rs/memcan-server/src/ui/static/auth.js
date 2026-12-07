@@ -25,7 +25,7 @@ function failure(response, data) {
   return new McpError('protocol', 'Server response could not be read.', { status });
 }
 
-async function send(doFetch, url, { method = 'GET', csrf } = {}) {
+async function send(doFetch, url, { method = 'GET', csrf, expectedStatus } = {}) {
   const headers = { Accept: 'application/json' };
   if (csrf) headers['X-CSRF-Token'] = csrf;
   let response;
@@ -43,6 +43,7 @@ async function send(doFetch, url, { method = 'GET', csrf } = {}) {
   const json = (response.headers.get('content-type') ?? '').includes('application/json');
   const data = json ? await response.json().catch(() => null) : null;
   if (!response.ok) throw failure(response, data);
+  if (expectedStatus && response.status !== expectedStatus) throw new McpError('protocol', 'Server response could not be read.');
   return data;
 }
 
@@ -65,19 +66,32 @@ export function createAuth({
     }
   }
 
+  async function session() {
+    const data = await sessionWithRetry();
+    if (!data || typeof data !== 'object' || typeof data.authenticated !== 'boolean') {
+      throw new McpError('protocol', 'Server response could not be read.');
+    }
+    if (data.authenticated && typeof data.csrfToken !== 'string') {
+      throw new McpError('protocol', 'Server response could not be read.');
+    }
+    return data;
+  }
+
+  const revoke = (csrf) => send(doFetch, '/ui/auth/logout', { method: 'POST', csrf, expectedStatus: 204 });
   return {
-    /** Current session, or `{authenticated: false}`. */
-    async session() {
-      const data = await sessionWithRetry();
-      if (!data || typeof data !== 'object' || typeof data.authenticated !== 'boolean') {
-        throw new McpError('protocol', 'Server response could not be read.');
+    session,
+    async logout(csrf) {
+      if (csrf) {
+        try {
+          return await revoke(csrf);
+        } catch (error) {
+          if (error.category !== 'forbidden') throw error;
+          // Another tab may have rotated the cookie and CSRF token.
+        }
       }
-      if (data.authenticated && typeof data.csrfToken !== 'string') {
-        throw new McpError('protocol', 'Server response could not be read.');
-      }
-      return data;
+      const current = await session();
+      if (current.authenticated) await revoke(current.csrfToken);
     },
-    logout: (csrf) => send(doFetch, '/ui/auth/logout', { method: 'POST', csrf }),
     activity: (csrf) => send(doFetch, '/ui/auth/activity', { method: 'POST', csrf }),
   };
 }

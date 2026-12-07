@@ -86,3 +86,19 @@ test('a throttled or unreachable session bootstrap is retried, honouring Retry-A
   await assert.rejects(long.auth.session(), (e) => e.category === 'throttled' && e.retryAfter === 600);
   assert.deepEqual(long.delays, [], 'never waits beyond 30 s');
 });
+
+test('logout requires the backend revocation acknowledgement', async () => {
+  const unexpected = recorder(() => new Response('OK'));
+  await assert.rejects(unexpected.auth.logout('tok'), (e) => e.category === 'protocol');
+});
+
+test('logout recovers a rotated CSRF token and can confirm an already signed-out browser', async () => {
+  const rotated = recorder((url, init, n) => [
+    json({ error: 'csrf' }, 403), json({ authenticated: true, csrfToken: 'current' }), new Response(null, { status: 204 }),
+  ][n - 1]);
+  await rotated.auth.logout('previous');
+  assert.equal(rotated.calls[2].headers.get('x-csrf-token'), 'current');
+  const absent = recorder(() => json({ authenticated: false }));
+  await absent.auth.logout();
+  assert.deepEqual(absent.calls.map((call) => call.url), ['/ui/auth/session']);
+});

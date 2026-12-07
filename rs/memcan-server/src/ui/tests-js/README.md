@@ -12,7 +12,7 @@ PLAYWRIGHT_CORE=/path/to/node_modules/playwright-core [CHROMIUM=/path/to/chrome]
   node rs/memcan-server/src/ui/tests-js/browser-check.mjs http://127.0.0.1:8199
 ```
 
-`mock-server.mjs` env: `MOCK_SECURE=1` (plain-HTTP sign-in not allowed: the UI shows "HTTPS required"),
+`mock-server.mjs` env: `MOCK_SECURE=1` (the HTTP UI links to the configured HTTPS sign-in page),
 `MOCK_SESSIONS=1` (session-bearing MCP), `MOCK_SSE=1` (SSE replies), `MOCK_SLOW_MS=<ms>` (delays task
 exports; also settable via `GET /__slow?ms=<ms>`), `MOCK_HOST_GUARD=1` (every `/ui/api/mcp` call gets the
 backend's `403 host_not_allowed`). `GET /__retitle?title=<t>` changes one fixture task to simulate a

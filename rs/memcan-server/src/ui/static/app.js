@@ -41,6 +41,8 @@ const state = {
   session: null,
   /** Whether the server accepts sign-in over plain HTTP; null until a bootstrap succeeds. */
   insecureHttpAllowed: null,
+  publicOrigin: null,
+  logoutStatus: null,
   ready: false,
   lastActivity: 0,
   /** Last silent re-bootstrap per cause, so a server that keeps refusing cannot cause a loop. */
@@ -372,8 +374,11 @@ async function startSession(info) {
 
 /** Ask the backend for the current browser session. */
 async function restoreSession() {
+  state.publicOrigin = null;
+  state.insecureHttpAllowed = null;
   const info = await auth.session();
   state.insecureHttpAllowed = info.insecureHttpAllowed === true;
+  state.publicOrigin = info.publicOrigin ?? null;
   if (info.authenticated) await startSession(info);
   else endSession();
 }
@@ -418,18 +423,19 @@ async function handleAuthFailure(client, error) {
 }
 
 async function signOut() {
-  const { session } = state;
-  if (!session) return;
-  await auth.logout(session.csrfToken).catch(async (error) => {
-    // A stale token (another tab signed in again) still means "sign this browser out".
-    if (error.category !== 'forbidden') return;
-    const current = await auth.session().catch(() => null);
-    if (current?.authenticated) await auth.logout(current.csrfToken).catch(() => {});
-  });
+  if (state.logoutStatus === 'pending') return;
+  const csrf = state.session?.csrfToken;
+  state.logoutStatus = 'pending';
   endSession();
-  renderConnection();
-  state.connectionNotice = { kind: 'info', text: 'Signed out.' };
-  navigate('/ui/login');
+  navigate('/ui/login', { replace: true });
+  try {
+    await auth.logout(csrf);
+    state.logoutStatus = null;
+    state.connectionNotice = { kind: 'info', text: 'Signed out.' };
+  } catch {
+    state.logoutStatus = 'unconfirmed';
+  }
+  render();
 }
 
 /** Foreground interaction extends the server's idle timeout; background polling never does. */
@@ -511,8 +517,9 @@ function render() {
     store: state.store,
     connected: Boolean(state.client),
     signedIn: Boolean(state.client),
-    httpsRequired: location.protocol === 'http:' && state.insecureHttpAllowed === false,
-    signInUnchecked: location.protocol === 'http:' && state.insecureHttpAllowed === null,
+    publicOrigin: state.publicOrigin,
+    logoutStatus: state.logoutStatus,
+    retryLogout: signOut,
     prefs,
     health: state.health,
     insecureHttp,

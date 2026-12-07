@@ -53,18 +53,22 @@ The task browser at `/ui/tasks` uses GitHub sign-in. To enable it:
    MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS=<your-github-login>
    ```
 
-3. Apply environment changes with `docker compose up -d --no-deps memcan` or restart the MemCan
-   service for a non-Docker installation. Open `<origin>/ui/tasks`. The UI stays unmounted if any of the four
-   `MEMCAN_WEBUI_*` settings above is missing or invalid. Preserve the original `Host` at the
-   proxy. The public URL permits its host on UI routes. Configure `MEMCAN_ALLOWED_HOSTS` separately
-   if agents also access `/mcp` through that host.
-
-When upgrading from password sign-in, replace `MEMCAN_WEBUI_USERNAME` and `MEMCAN_WEBUI_PASSWORD`
-with these settings and remove any UI proxy Basic-auth middleware.
+3. For an initial Compose installation or an upgrade from password sign-in, install the release's
+   Compose files and pull both images with `docker compose pull traefik memcan`. Use a Traefik
+   version that supports `accesslog.fields.queryparameters.defaultmode` (verified with v3.8.0).
+   Apply the configuration with `docker compose up -d --no-deps traefik memcan` before the first
+   sign-in. On a non-Docker installation, restart MemCan and configure the reverse proxy to omit
+   callback query strings from its access logs. When migrating, remove the old
+   `MEMCAN_WEBUI_USERNAME`, `MEMCAN_WEBUI_PASSWORD`, and UI proxy Basic-auth middleware.
+4. Open `<origin>/ui/tasks`. The UI stays unmounted if any of the four settings is missing or
+   invalid. Preserve the original `Host` at the proxy. The public URL permits its host on UI
+   routes. Configure `MEMCAN_ALLOWED_HOSTS` separately if agents access `/mcp` through that host.
 
 Separate GitHub usernames with commas. MemCan matches each complete username case-insensitively.
-Before a username change, remove the old name and apply the change as in step 3 because anyone can
-claim the old name. After verifying the new name, add it and apply the updated list. See [GitHub’s guidance on username changes](https://docs.github.com/en/account-and-profile/concepts/username-changes).
+For later allowlist edits, apply each change with `docker compose up -d --no-deps memcan` or
+restart the MemCan service. Before a username change, remove the old name and apply the change
+because anyone can claim it. After verifying the new name, add it and apply the updated list.
+See [GitHub’s guidance on username changes](https://docs.github.com/en/account-and-profile/concepts/username-changes).
 All listed accounts receive `MEMCAN_WEBUI_ROLE` (default `viewer`). Every role is read-only.
 
 GitHub tokens are used to verify identity and discarded. MemCan's HttpOnly session cookie expires

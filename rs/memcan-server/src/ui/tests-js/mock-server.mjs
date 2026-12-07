@@ -143,9 +143,10 @@ function startUiSession(res) {
   res.setHeader('set-cookie', `${COOKIE}=${id}; Path=/ui; HttpOnly; SameSite=Strict`);
 }
 
-function signedIn(session) {
+function signedIn(session, publicOrigin) {
   return {
     authenticated: true,
+    publicOrigin,
     username: USERNAME,
     role: 'viewer',
     csrfToken: session.csrf,
@@ -163,8 +164,9 @@ function handleAuth(req, res, url) {
   const path = url.pathname;
   if (path === '/ui/auth/session' && req.method === 'GET') {
     const existing = uiSession(req);
-    if (existing) return json(res, 200, signedIn(existing));
-    return json(res, 200, { authenticated: false, insecureHttpAllowed: INSECURE_ALLOWED });
+    const publicOrigin = INSECURE_ALLOWED ? `http://${req.headers.host}` : 'https://memcan.example';
+    if (existing) return json(res, 200, signedIn(existing, publicOrigin));
+    return json(res, 200, { authenticated: false, insecureHttpAllowed: INSECURE_ALLOWED, publicOrigin });
   }
   if (path === '/ui/auth/github/login' && req.method === 'GET') {
     // The Rust tests exercise the OAuth handshake. Here the redirect stands in for its callback.

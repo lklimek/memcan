@@ -43,16 +43,21 @@ try {
     await page.close();
   }
 
-  step('server refuses plain HTTP: HTTPS required, no sign-in link');
+  step('an HTTP task bookmark continues to the configured HTTPS sign-in page');
   {
     const page = await browser.newPage();
     await page.route('**/ui/auth/session', (route) =>
-      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ authenticated: false, insecureHttpAllowed: false }) }),
+      route.fulfill({ status: 200, contentType: 'application/json', body: JSON.stringify({ authenticated: false, insecureHttpAllowed: false, publicOrigin: 'https://memcan.example' }) }),
     );
-    await page.goto(`${BASE}/ui/login`);
-    await page.getByRole('heading', { name: 'HTTPS required' }).waitFor();
+    const target = '/ui/tasks/abc?project=memcan';
+    await page.route('https://memcan.example/ui/login?*', (route) => route.fulfill({ contentType: 'text/html', body: 'Canonical login' }));
+    await page.goto(`${BASE}${target}`);
+    await page.getByRole('link', { name: 'Continue to MemCan sign-in' }).click();
+    const canonical = new URL(page.url());
+    assert.equal(canonical.origin, 'https://memcan.example');
+    assert.equal(canonical.pathname, '/ui/login');
+    assert.equal(canonical.searchParams.get('returnTo'), target);
     assert.equal(await loginLink(page).count(), 0);
-    assert.equal(await warning(page).count(), 0, 'the HTTPS explanation replaces the warning');
     await page.close();
   }
   console.log('PASS');
