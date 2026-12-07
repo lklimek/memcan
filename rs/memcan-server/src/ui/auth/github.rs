@@ -422,12 +422,21 @@ pub(in crate::ui) async fn login(
         ));
     }
     match github.begin(auth, &headers, return_to.as_deref()) {
-        Err(UiError::Busy) => Ok(redirect(
-            github
-                .login_page(Some("login_busy"), return_to.as_deref())
-                .as_str(),
-            [],
-        )),
+        Err(UiError::Busy) => {
+            if let Some(suppressed) = auth.rejections.note(Rejection::PendingFull) {
+                warn!(
+                    pending = MAX_PENDING,
+                    suppressed_since_last_warning = suppressed,
+                    "web UI GitHub pending sign-in limit reached"
+                );
+            }
+            Ok(redirect(
+                github
+                    .login_page(Some("login_busy"), return_to.as_deref())
+                    .as_str(),
+                [],
+            ))
+        }
         result => result,
     }
 }

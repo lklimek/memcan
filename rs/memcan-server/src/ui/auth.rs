@@ -167,6 +167,7 @@ enum Rejection {
     Origin,
     Csrf,
     OAuthState,
+    PendingFull,
 }
 
 /// Minimum spacing of warnings per [`Rejection`] kind; refusals in between are only counted.
@@ -176,7 +177,7 @@ const REJECTION_LOG_INTERVAL: Duration = Duration::from_secs(60);
 /// [`REJECTION_LOG_INTERVAL`] carrying the count suppressed since the previous warning.
 #[derive(Default)]
 struct RejectionLog {
-    kinds: Mutex<[(Option<Instant>, u64); 5]>,
+    kinds: Mutex<[(Option<Instant>, u64); 6]>,
 }
 
 impl RejectionLog {

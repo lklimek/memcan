@@ -764,6 +764,12 @@ pub(crate) mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn webui_oauth_pending_limit_preserves_the_return_path_without_issuing_a_cookie() {
+        let log = tempfile::NamedTempFile::new().unwrap();
+        let subscriber = tracing_subscriber::fmt()
+            .with_ansi(false)
+            .with_writer(Arc::new(log.reopen().unwrap()))
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
         let (app, _) = app();
         for _ in 0..256 {
             let response = app
@@ -773,16 +779,22 @@ pub(crate) mod tests {
                 .unwrap();
             assert!(set_cookie(&response).starts_with("__Host-memcan_ui_oauth="));
         }
-        let response = app
-            .oneshot(get("/ui/auth/github/login?returnTo=%2Fui%2Ftasks%2Fabc"))
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::FOUND);
-        assert_eq!(
-            response.headers()[header::LOCATION],
-            format!("{ORIGIN}/ui/login?login_error=login_busy&returnTo=%2Fui%2Ftasks%2Fabc")
-        );
-        assert!(response.headers().get(header::SET_COOKIE).is_none());
+        for _ in 0..2 {
+            let response = app
+                .clone()
+                .oneshot(get("/ui/auth/github/login?returnTo=%2Fui%2Ftasks%2Fabc"))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::FOUND);
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("{ORIGIN}/ui/login?login_error=login_busy&returnTo=%2Fui%2Ftasks%2Fabc")
+            );
+            assert!(response.headers().get(header::SET_COOKIE).is_none());
+        }
+        let warnings = std::fs::read_to_string(log.path()).unwrap();
+        assert_eq!(warnings.matches("pending sign-in limit reached").count(), 1);
+        assert!(warnings.contains("pending=256"));
     }
 
     struct OAuthStart {
@@ -1034,26 +1046,60 @@ pub(crate) mod tests {
         }
     }
 
-    #[tokio::test(start_paused = true)]
-    async fn webui_oauth_state_expires_and_cancelled_sign_in_preserves_the_task_link() {
-        let (app, _) = app();
-        let started = start_oauth(&app, "/ui/tasks/abc", "").await;
-        let response = app
-            .clone()
-            .oneshot(get_with(
-                &format!(
-                    "/ui/auth/github/callback?error=access_denied&state={}",
-                    started.state
-                ),
-                &[("cookie", &started.cookie)],
-            ))
-            .await
-            .unwrap();
-        assert_eq!(
-            response.headers()[header::LOCATION],
-            "/ui/login?login_error=login_cancelled&returnTo=%2Fui%2Ftasks%2Fabc"
-        );
+    #[tokio::test]
+    async fn webui_oauth_unsuccessful_callbacks_clear_the_flow_and_preserve_the_task() {
+        let mut github = mockito::Server::new_async().await;
+        let (app, _) = oauth_app(&github);
+        let token = github
+            .mock("POST", "/login/oauth/access_token")
+            .expect(0)
+            .create_async()
+            .await;
+        for (parameters, expected) in [
+            ("&error=access_denied", "login_cancelled"),
+            ("&error=redirect_uri_mismatch", "oauth_failed"),
+            ("&error=other", "oauth_failed"),
+            ("&code=", "oauth_failed"),
+            ("", "oauth_failed"),
+        ] {
+            let started = start_oauth(&app, "/ui/tasks/abc", "").await;
+            let response = app
+                .clone()
+                .oneshot(get_with(
+                    &format!(
+                        "/ui/auth/github/callback?state={}{parameters}",
+                        started.state
+                    ),
+                    &[("cookie", &started.cookie)],
+                ))
+                .await
+                .unwrap();
+            assert_eq!(
+                response.headers()[header::LOCATION],
+                format!("/ui/login?login_error={expected}&returnTo=%2Fui%2Ftasks%2Fabc")
+            );
+            assert_eq!(
+                response
+                    .headers()
+                    .get_all(header::SET_COOKIE)
+                    .iter()
+                    .count(),
+                1
+            );
+            let cookie = set_cookie(&response);
+            assert!(cookie.starts_with("__Host-memcan_ui_oauth=;") && cookie.contains("Max-Age=0"));
+            let finished = finish_oauth(&app, &started, &started.cookie).await;
+            assert_eq!(
+                finished.headers()[header::LOCATION],
+                "/ui/login?login_error=state_mismatch"
+            );
+        }
+        token.assert_async().await;
+    }
 
+    #[tokio::test(start_paused = true)]
+    async fn webui_oauth_state_expires() {
+        let (app, _) = app();
         let started = start_oauth(&app, "/ui/tasks/abc", "").await;
         tokio::time::advance(Duration::from_secs(300)).await;
         let expired = finish_oauth(&app, &started, &started.cookie).await;

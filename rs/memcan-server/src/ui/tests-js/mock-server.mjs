@@ -13,7 +13,7 @@ const STATIC_DIR = fileURLToPath(new URL('../static/', import.meta.url));
 const PORT = Number(process.argv[2] ?? 8199);
 const USERNAME = 'viewer';
 const COOKIE = 'memcan_ui';
-// Plain HTTP sign-in is allowed unless MOCK_SECURE=1 (then the UI must show "HTTPS required").
+// Plain HTTP sign-in is allowed unless MOCK_SECURE=1 (then the UI links to the configured HTTPS sign-in page).
 const INSECURE_ALLOWED = process.env.MOCK_SECURE !== '1';
 const CSP =
   "default-src 'none'; script-src 'self'; style-src 'self'; connect-src 'self'; img-src 'self'; font-src 'none'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'none'";
