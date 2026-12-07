@@ -56,8 +56,10 @@ The task browser at `/ui/tasks` uses GitHub sign-in. To enable it:
 3. For an initial Compose installation or an upgrade from password sign-in, install the release's
    Compose files and pull both images with `docker compose pull traefik memcan`. Use a Traefik
    version that supports `accesslog.fields.queryparameters.defaultmode` (verified with v3.8.0).
-   Apply the configuration with `docker compose up -d --no-deps traefik memcan` before the first
-   sign-in. On a non-Docker installation, restart MemCan and configure the reverse proxy to omit
+   On a fresh installation, run `docker compose up -d` to start all enabled profiles. When
+   upgrading a running Compose installation, run `docker compose up -d --no-deps traefik`
+   and then `docker compose up -d --no-deps memcan` before the first sign-in.
+   On a non-Docker installation, restart MemCan and configure the reverse proxy to omit
    callback query strings from its access logs. When migrating, remove the old
    `MEMCAN_WEBUI_USERNAME`, `MEMCAN_WEBUI_PASSWORD`, and UI proxy Basic-auth middleware.
 4. Open `<origin>/ui/tasks`. The UI stays unmounted if any of the four settings is missing or
