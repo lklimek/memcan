@@ -2606,7 +2606,7 @@ mod tests {
                 api_key: None,
                 webui_github_client_id: None,
                 webui_github_client_secret: None,
-                webui_github_allowed_ids: None,
+                webui_github_allowed_logins: None,
                 webui_public_url: None,
                 lancedb_path: "/tmp/test".into(),
                 default_user_id: "global".into(),

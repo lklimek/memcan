@@ -136,7 +136,7 @@ fn auth_from(settings: &Settings) -> Option<Auth> {
         settings.webui_github_client_id.as_deref(),
         settings.webui_github_client_secret.as_deref(),
         settings.webui_public_url.as_deref(),
-        settings.webui_github_allowed_ids.as_deref(),
+        settings.webui_github_allowed_logins.as_deref(),
         settings.webui_allow_insecure_http,
     ) {
         Ok(github) => github,
@@ -273,7 +273,7 @@ pub(crate) mod tests {
         Settings {
             webui_github_client_id: Some("client-id".into()),
             webui_github_client_secret: Some("client-secret".into()),
-            webui_github_allowed_ids: Some("42, 43".into()),
+            webui_github_allowed_logins: Some("42, LkLiMek, mona-cat_acme".into()),
             webui_public_url: Some(ORIGIN.into()),
             ..Settings::default()
         }
@@ -493,7 +493,7 @@ pub(crate) mod tests {
                 ..credentials()
             },
             Settings {
-                webui_github_allowed_ids: None,
+                webui_github_allowed_logins: None,
                 ..credentials()
             },
             Settings {
@@ -512,14 +512,6 @@ pub(crate) mod tests {
     fn webui_router_refuses_invalid_oauth_settings() {
         let (dispatch, _) = fake_dispatch();
         let invalid = [
-            Settings {
-                webui_github_allowed_ids: Some("42, 42".into()),
-                ..credentials()
-            },
-            Settings {
-                webui_github_allowed_ids: Some("42, *".into()),
-                ..credentials()
-            },
             Settings {
                 webui_public_url: Some("https://memcan.example/ui".into()),
                 ..credentials()
@@ -546,6 +538,33 @@ pub(crate) mod tests {
             assert!(
                 router(&settings, Arc::clone(&dispatch)).is_none(),
                 "{settings:?}"
+            );
+        }
+        let too_long = "a".repeat(40);
+        for entries in [
+            "",
+            "alice,",
+            "alice, ,bob",
+            "alice, ALICE",
+            "alice,*",
+            "@alice",
+            "two words",
+            "móna",
+            "-alice",
+            "alice-",
+            "a--b",
+            "alice.example",
+            "alice_",
+            "alice_a_b",
+            too_long.as_str(),
+        ] {
+            let settings = Settings {
+                webui_github_allowed_logins: Some(entries.into()),
+                ..credentials()
+            };
+            assert!(
+                router(&settings, Arc::clone(&dispatch)).is_none(),
+                "{entries:?}"
             );
         }
         for role in ["viewer", "Editor", "admin"] {
@@ -878,7 +897,7 @@ pub(crate) mod tests {
         let target = "/ui/tasks/abc/?project=memcan";
         let started = start_oauth(&app, target, &old_cookie).await;
         let (token, user) =
-            mock_identity(&mut github, "renamed-user", 42, started.challenge.clone()).await;
+            mock_identity(&mut github, "lKliMek", 42, started.challenge.clone()).await;
 
         let invalid = finish_oauth(&app, &started, "__Host-memcan_ui_oauth=wrong").await;
         assert_eq!(
@@ -907,7 +926,7 @@ pub(crate) mod tests {
         let pair = cookie_pair(session_cookie);
         assert_ne!(pair, old_cookie);
         let (_, current) = session_state(&app, &[("cookie", &pair)]).await;
-        assert_eq!(current["username"], "renamed-user");
+        assert_eq!(current["username"], "lKliMek");
         assert_eq!(current["role"], "viewer");
         assert!((1799..=1800).contains(&current["idleExpiresIn"].as_u64().unwrap()));
         assert!((28799..=28800).contains(&current["absoluteExpiresIn"].as_u64().unwrap()));
@@ -932,12 +951,12 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn webui_oauth_callback_denies_unlisted_accounts_and_discards_external_return_paths() {
+    async fn webui_oauth_callback_denies_unlisted_login_even_when_numeric_id_matches() {
         let mut github = mockito::Server::new_async().await;
         let (app, _) = oauth_app(&github);
         let started = start_oauth(&app, "/ui/../mcp", "").await;
         let (token, user) =
-            mock_identity(&mut github, "testuser", 44, started.challenge.clone()).await;
+            mock_identity(&mut github, "lklimek-other", 42, started.challenge.clone()).await;
         let response = finish_oauth(&app, &started, &started.cookie).await;
         assert_eq!(
             response.headers()[header::LOCATION],

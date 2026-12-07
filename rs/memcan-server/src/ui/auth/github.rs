@@ -22,7 +22,7 @@ pub(in crate::ui) struct Github {
     client_id: String,
     client_secret: String,
     callback: Url,
-    allowed_ids: HashSet<u64>,
+    allowed_logins: HashSet<String>,
     pending: Mutex<HashMap<[u8; 32], PendingLogin>>,
     token_url: Url,
     user_url: Url,
@@ -38,7 +38,7 @@ struct PendingLogin {
 #[derive(Debug, thiserror::Error)]
 pub(in crate::ui) enum ConfigError {
     #[error(
-        "set MEMCAN_WEBUI_GITHUB_CLIENT_ID, MEMCAN_WEBUI_GITHUB_CLIENT_SECRET, MEMCAN_WEBUI_PUBLIC_URL and MEMCAN_WEBUI_GITHUB_ALLOWED_IDS"
+        "set MEMCAN_WEBUI_GITHUB_CLIENT_ID, MEMCAN_WEBUI_GITHUB_CLIENT_SECRET, MEMCAN_WEBUI_PUBLIC_URL and MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS"
     )]
     Required,
     #[error(
@@ -46,13 +46,27 @@ pub(in crate::ui) enum ConfigError {
     )]
     PublicUrl,
     #[error(
-        "MEMCAN_WEBUI_GITHUB_ALLOWED_IDS must list distinct positive GitHub user IDs separated by commas"
+        "MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS must list distinct GitHub usernames separated by commas"
     )]
-    AllowedIds,
+    AllowedLogins,
     #[error("could not initialize the GitHub OAuth HTTP client")]
     Client(#[from] reqwest::Error),
     #[error("could not parse a built-in GitHub endpoint")]
     Endpoint,
+}
+
+fn valid_login(login: &str) -> bool {
+    // Managed users on github.com have an enterprise shortcode after an underscore.
+    let (name, shortcode) = login
+        .split_once('_')
+        .map_or((login, None), |(name, code)| (name, Some(code)));
+    login.len() <= 39
+        && name
+            .split('-')
+            .all(|part| !part.is_empty() && part.bytes().all(|b| b.is_ascii_alphanumeric()))
+        && shortcode.is_none_or(|code| {
+            (3..=8).contains(&code.len()) && code.bytes().all(|b| b.is_ascii_alphanumeric())
+        })
 }
 
 impl Github {
@@ -60,7 +74,7 @@ impl Github {
         client_id: Option<&str>,
         client_secret: Option<&str>,
         public_url: Option<&str>,
-        allowed_ids: Option<&str>,
+        allowed_logins: Option<&str>,
         allow_http: bool,
     ) -> Result<Self, ConfigError> {
         let non_empty = |s: &str| !s.trim().is_empty();
@@ -84,11 +98,14 @@ impl Github {
             return Err(ConfigError::PublicUrl);
         }
         callback.set_path(CALLBACK_PATH);
-        let mut ids = HashSet::new();
-        for entry in allowed_ids.ok_or(ConfigError::Required)?.split(',') {
-            let id: u64 = entry.trim().parse().map_err(|_| ConfigError::AllowedIds)?;
-            if id == 0 || !ids.insert(id) {
-                return Err(ConfigError::AllowedIds);
+        let mut logins = HashSet::new();
+        for login in allowed_logins
+            .ok_or(ConfigError::Required)?
+            .split(',')
+            .map(str::trim)
+        {
+            if !valid_login(login) || !logins.insert(login.to_ascii_lowercase()) {
+                return Err(ConfigError::AllowedLogins);
             }
         }
         Ok(Self {
@@ -100,7 +117,7 @@ impl Github {
             client_id: client_id.into(),
             client_secret: client_secret.into(),
             callback,
-            allowed_ids: ids,
+            allowed_logins: logins,
             pending: Mutex::default(),
             token_url: Url::parse(TOKEN_URL).map_err(|_| ConfigError::Endpoint)?,
             user_url: Url::parse(USER_URL).map_err(|_| ConfigError::Endpoint)?,
@@ -242,7 +259,10 @@ impl Github {
             .error_for_status()?
             .json()
             .await?;
-        if !self.allowed_ids.contains(&user.id) {
+        if !self
+            .allowed_logins
+            .contains(&user.login.to_ascii_lowercase())
+        {
             return Err(SignInError::NotAllowed { github_id: user.id });
         }
         Ok(user)

@@ -50,19 +50,21 @@ The task browser at `/ui/tasks` uses GitHub sign-in. To enable it:
    MEMCAN_WEBUI_PUBLIC_URL=https://memcan.example.com
    MEMCAN_WEBUI_GITHUB_CLIENT_ID=your-client-id
    MEMCAN_WEBUI_GITHUB_CLIENT_SECRET=your-client-secret
-   MEMCAN_WEBUI_GITHUB_ALLOWED_IDS=your-numeric-user-id
+   MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS=<your-github-login>
    ```
 
-3. Restart the server and open `<origin>/ui/tasks`. The UI stays unmounted if any of the four
+3. Apply environment changes with `docker compose up -d --no-deps memcan` or restart the MemCan
+   service for a non-Docker installation. Open `<origin>/ui/tasks`. The UI stays unmounted if any of the four
    `MEMCAN_WEBUI_*` settings above is missing or invalid. Preserve the original `Host` at the
    proxy. The public URL permits its host on UI routes. Configure `MEMCAN_ALLOWED_HOSTS` separately
    if agents also access `/mcp` through that host.
 
 When upgrading from password sign-in, replace `MEMCAN_WEBUI_USERNAME` and `MEMCAN_WEBUI_PASSWORD`
-with these settings and remove any UI proxy Basic-auth middleware. Look up each allowed account’s
-numeric ID with `gh api users/<login> --jq .id` and separate multiple IDs with commas. The ID stays
-the same when the user changes their GitHub username. Restart MemCan after editing the allowlist.
-See [GitHub’s user API](https://docs.github.com/en/rest/users/users#get-a-user-using-their-id).
+with these settings and remove any UI proxy Basic-auth middleware.
+
+Separate GitHub usernames with commas. MemCan matches each complete username case-insensitively.
+Before a username change, remove the old name and apply the change as in step 3 because anyone can
+claim the old name. After verifying the new name, add it and apply the updated list. See [GitHub’s guidance on username changes](https://docs.github.com/en/account-and-profile/concepts/username-changes).
 All listed accounts receive `MEMCAN_WEBUI_ROLE` (default `viewer`). Every role is read-only.
 
 GitHub tokens are used to verify identity and discarded. MemCan's HttpOnly session cookie expires

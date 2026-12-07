@@ -370,8 +370,8 @@ pub struct Settings {
     pub webui_github_client_id: Option<String>,
     /// GitHub OAuth client secret for the web UI.
     pub webui_github_client_secret: Option<String>,
-    /// Comma-separated numeric GitHub user IDs allowed to sign in.
-    pub webui_github_allowed_ids: Option<String>,
+    /// Comma-separated GitHub usernames allowed to sign in.
+    pub webui_github_allowed_logins: Option<String>,
     /// Browser-facing origin used to construct the GitHub OAuth callback URL.
     pub webui_public_url: Option<String>,
     /// Role assigned to allowed GitHub accounts; `None` means viewer.
@@ -437,7 +437,10 @@ impl std::fmt::Debug for Settings {
                 "webui_github_client_secret",
                 &self.webui_github_client_secret.as_ref().map(|_| "***"),
             )
-            .field("webui_github_allowed_ids", &self.webui_github_allowed_ids)
+            .field(
+                "webui_github_allowed_logins",
+                &self.webui_github_allowed_logins,
+            )
             .field(
                 "webui_public_url_configured",
                 &self.webui_public_url.is_some(),
@@ -483,7 +486,7 @@ impl Default for Settings {
             api_key: None,
             webui_github_client_id: None,
             webui_github_client_secret: None,
-            webui_github_allowed_ids: None,
+            webui_github_allowed_logins: None,
             webui_public_url: None,
             webui_role: None,
             webui_allow_insecure_http: false,
@@ -595,7 +598,7 @@ impl Settings {
             .filter(|s| !s.is_empty());
         let webui_github_client_id = env_non_blank("MEMCAN_WEBUI_GITHUB_CLIENT_ID");
         let webui_github_client_secret = env_non_blank("MEMCAN_WEBUI_GITHUB_CLIENT_SECRET");
-        let webui_github_allowed_ids = env_non_blank("MEMCAN_WEBUI_GITHUB_ALLOWED_IDS");
+        let webui_github_allowed_logins = env_non_blank("MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS");
         let webui_public_url = env_non_blank("MEMCAN_WEBUI_PUBLIC_URL");
         let webui_role = env_non_blank("MEMCAN_WEBUI_ROLE");
         let webui_allow_insecure_http = env_or(
@@ -649,7 +652,7 @@ impl Settings {
             api_key,
             webui_github_client_id,
             webui_github_client_secret,
-            webui_github_allowed_ids,
+            webui_github_allowed_logins,
             webui_public_url,
             webui_role,
             webui_allow_insecure_http,
@@ -1505,7 +1508,7 @@ mod tests {
         "OLLAMA_API_KEY",
         "MEMCAN_WEBUI_GITHUB_CLIENT_ID",
         "MEMCAN_WEBUI_GITHUB_CLIENT_SECRET",
-        "MEMCAN_WEBUI_GITHUB_ALLOWED_IDS",
+        "MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS",
         "MEMCAN_WEBUI_PUBLIC_URL",
         "MEMCAN_WEBUI_ROLE",
         "MEMCAN_WEBUI_ALLOW_INSECURE_HTTP",
@@ -2862,7 +2865,10 @@ mod tests {
         let settings = load_with(&[
             ("MEMCAN_WEBUI_GITHUB_CLIENT_ID", Some("client-id")),
             ("MEMCAN_WEBUI_GITHUB_CLIENT_SECRET", Some("never-print-me")),
-            ("MEMCAN_WEBUI_GITHUB_ALLOWED_IDS", Some("583231, 21031067")),
+            (
+                "MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS",
+                Some("LkLiMek, mona-cat"),
+            ),
             ("MEMCAN_WEBUI_PUBLIC_URL", Some("https://memcan.example")),
         ])
         .unwrap();
@@ -2875,8 +2881,8 @@ mod tests {
             Some("never-print-me")
         );
         assert_eq!(
-            settings.webui_github_allowed_ids.as_deref(),
-            Some("583231, 21031067")
+            settings.webui_github_allowed_logins.as_deref(),
+            Some("LkLiMek, mona-cat")
         );
         assert_eq!(
             settings.webui_public_url.as_deref(),
@@ -2890,7 +2896,7 @@ mod tests {
         let settings = load_with(&[("MEMCAN_WEBUI_GITHUB_CLIENT_SECRET", Some(" "))]).unwrap();
         assert!(settings.webui_github_client_id.is_none());
         assert!(settings.webui_github_client_secret.is_none());
-        assert!(settings.webui_github_allowed_ids.is_none());
+        assert!(settings.webui_github_allowed_logins.is_none());
         assert!(settings.webui_public_url.is_none());
     }
 }

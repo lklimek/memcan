@@ -214,7 +214,7 @@ Environment variables (loaded from `~/.config/memcan/.env` or `.env`):
 | `MEMCAN_WEBUI_PUBLIC_URL` | *(none)* | Browser-facing origin. The OAuth callback is `<origin>/ui/auth/github/callback`. All four GitHub sign-in settings are required to mount `/ui*`. |
 | `MEMCAN_WEBUI_GITHUB_CLIENT_ID` | *(none)* | OAuth client identifier. |
 | `MEMCAN_WEBUI_GITHUB_CLIENT_SECRET` | *(none)* | OAuth client secret. Masked in `Settings` debug output. |
-| `MEMCAN_WEBUI_GITHUB_ALLOWED_IDS` | *(none)* | Comma-separated numeric GitHub user IDs allowed to sign in. |
+| `MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS` | *(none)* | Comma-separated GitHub usernames allowed to sign in (case-insensitive). |
 | `MEMCAN_WEBUI_ROLE` | `viewer` | Role of all allowed accounts: `viewer` \| `editor` \| `admin` (case-insensitive). Every role gets the read-only tool allowlist until write features ship. |
 | `MEMCAN_WEBUI_SESSION_IDLE_SECS` | `1800` | Web UI session idle timeout. Only foreground activity (`POST /ui/auth/activity`) extends it, never API polling. |
 | `MEMCAN_WEBUI_SESSION_ABSOLUTE_SECS` | `28800` | Web UI session absolute lifetime. Both timeouts must be positive with idle ≤ absolute, or `/ui*` stays unmounted with a `warn!`. |
