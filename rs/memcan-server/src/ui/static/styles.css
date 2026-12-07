@@ -619,33 +619,8 @@ pre.plain {
 
 /* ---------------------------------------------------------------- sign in */
 
-.login-form {
+.login-panel {
   max-width: 40rem;
-}
-
-.login-form label {
-  display: block;
-  font-weight: 600;
-  margin-bottom: 4px;
-}
-
-.login-form > input {
-  display: block;
-  box-sizing: border-box;
-  width: 100%;
-  max-width: 28rem;
-  margin-bottom: 12px;
-}
-
-.password-row {
-  display: flex;
-  gap: 8px;
-  max-width: 28rem;
-}
-
-.password-row input {
-  flex: 1;
-  min-width: 0;
 }
 
 .help {
@@ -656,21 +631,6 @@ pre.plain {
 
 .help p {
   margin: 0 0 4px;
-}
-
-.form-error {
-  color: var(--danger);
-  font-weight: 600;
-  min-height: 1.5em;
-  margin: 8px 0;
-}
-
-.form-actions {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 12px;
-  align-items: center;
-  margin: 12px 0;
 }
 
 /* ---------------------------------------------------------------- tasks */

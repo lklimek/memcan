@@ -39,40 +39,51 @@ instead of advertising a missing endpoint with `404`.
 
 ### Read-only tasks web UI
 
-Set both `MEMCAN_WEBUI_USERNAME` and `MEMCAN_WEBUI_PASSWORD` to mount the task browser at
-`/ui/tasks`; leaving either value unset or empty keeps every `/ui*` route unmounted. The password is
-masked in settings debug output.
+The task browser at `/ui/tasks` uses GitHub sign-in. To enable it:
 
-The UI is a static single-page app embedded in `memcan-server`. Sign in with that account on the
-login page, or put a reverse proxy with Basic auth in front and pass its `Authorization` header
-through: valid Basic credentials for the same account open the UI without the form, and invalid
-ones fall back to it (the app never triggers a browser login prompt). The browser then holds only
-an HttpOnly session cookie and a CSRF token; it never sees `MEMCAN_API_KEY`. Tasks are read
-through the server's own `/ui/api/mcp` backend, which allows only the read tools (`get_todo`,
-`list_todos`, `export_collection` for todos, `list_collections`, `get_queue_status`) and calls the
-MCP service in-process. Agents keep using `/mcp` with the Bearer key.
+1. Register a dedicated [GitHub OAuth App](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app)
+   with the public MemCan origin as its homepage and `<origin>/ui/auth/github/callback` as its
+   authorization callback. A GitHub App also works with that callback and no additional permissions.
+2. Set the following values in the server's environment or `.env`:
 
-Sessions live in memory: they end after 30 idle minutes or 8 hours
-(`MEMCAN_WEBUI_SESSION_IDLE_SECS`, `MEMCAN_WEBUI_SESSION_ABSOLUTE_SECS`), on **Sign out**, and on
-server restart. Signing out cannot remove Basic credentials the browser cached for a proxy; close
-the browser for that. After three failed sign-ins in a row, each further attempt has to wait a
-little longer (up to 5 minutes); a successful sign-in resets it. Someone who keeps guessing can keep
-new sign-ins waiting, so keep the UI behind the proxy IP allowlist, and use a long random password
-(the server warns at startup about one shorter than 12 characters). The account role
-(`MEMCAN_WEBUI_ROLE`, default `viewer`) is reported in the UI; every role is read-only for now.
+   ```dotenv
+   MEMCAN_WEBUI_PUBLIC_URL=https://memcan.example.com
+   MEMCAN_WEBUI_GITHUB_CLIENT_ID=your-client-id
+   MEMCAN_WEBUI_GITHUB_CLIENT_SECRET=your-client-secret
+   MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS=<your-github-login>
+   ```
 
-Sign-in assumes HTTPS terminated by a reverse proxy. On plain HTTP the UI shows "HTTPS required"
-unless `MEMCAN_WEBUI_ALLOW_INSECURE_HTTP=true` is set, in which case it works with a warning banner
-and passwords and session cookies can be intercepted. The UI backend only accepts loopback `Host`
-names by default: to use it via another name (e.g. `http://agentic.lan:8190`), add that name to
-`MEMCAN_ALLOWED_HOSTS`.
+3. For an initial Compose installation or an upgrade from password sign-in, install the release's
+   Compose files and pull both images with `docker compose pull traefik memcan`. Use a Traefik
+   version that supports `accesslog.fields.queryparameters.defaultmode` (verified with v3.8.0).
+   On a fresh installation, run `docker compose up -d` to start all enabled profiles. When
+   upgrading a running Compose installation, run `docker compose up -d --no-deps traefik`
+   and then `docker compose up -d --no-deps memcan` before the first sign-in.
+   On a non-Docker installation, restart MemCan and configure the reverse proxy to omit
+   callback query strings from its access logs. When migrating, remove the old
+   `MEMCAN_WEBUI_USERNAME`, `MEMCAN_WEBUI_PASSWORD`, and UI proxy Basic-auth middleware.
+4. Open `<origin>/ui/tasks`. The UI stays unmounted if any of the four settings is missing or
+   invalid. Preserve the original `Host` at the proxy. The public URL permits its host on UI
+   routes. Configure `MEMCAN_ALLOWED_HOSTS` separately if agents access `/mcp` through that host.
 
-The bundled Docker Compose entrypoint is plain HTTP without TLS. Its dedicated `/ui*` router skips
-the API's Bearer middleware but keeps `TRAEFIK_IP_ALLOWLIST` (localhost only by default) and a
-per-client rate limits: a tight one for the sign-in endpoints (`/ui/auth/*`, 30 requests/min after
-a burst of 10) and a flood guard for everything else (`average=50` req/s, `burst=100`) that normal
-use never reaches. Keep the allowlist at its default until TLS is configured. `docker-compose.yml` contains a commented example of an optional Traefik `basicauth`
-middleware that passes the header through.
+Separate GitHub usernames with commas. MemCan matches each complete username case-insensitively.
+For later allowlist edits, apply each change with `docker compose up -d --no-deps memcan` or
+restart the MemCan service. Before a username change, remove the old name and apply the change
+because anyone can claim it. After verifying the new name, add it and apply the updated list.
+See [GitHub’s guidance on username changes](https://docs.github.com/en/account-and-profile/concepts/username-changes).
+All listed accounts receive `MEMCAN_WEBUI_ROLE` (default `viewer`). Every role is read-only.
+
+GitHub tokens are used to verify identity and discarded. MemCan's HttpOnly session cookie expires
+after 30 minutes idle or 8 hours total (`MEMCAN_WEBUI_SESSION_IDLE_SECS`,
+`MEMCAN_WEBUI_SESSION_ABSOLUTE_SECS`). Sign-out and server restarts end MemCan sessions. The browser
+uses the session and a CSRF token to reach the read-only UI backend at `/ui/api/mcp`. Agents can
+continue to use `/mcp` with their Bearer key.
+
+Terminate TLS at the reverse proxy. For local testing, an HTTP public URL requires
+`MEMCAN_WEBUI_ALLOW_INSECURE_HTTP=true`. The bundled Compose entrypoint serves plain HTTP.
+Its dedicated UI routers enforce `TRAEFIK_IP_ALLOWLIST` (localhost by default) and separate
+per-client rate limits for authentication and other UI requests. When using an external proxy,
+exclude the OAuth callback query string from its access logs.
 
 ### Stack
 

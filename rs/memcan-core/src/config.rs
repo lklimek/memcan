@@ -366,11 +366,15 @@ pub struct Settings {
     pub listen: String,
     /// Bearer token for MemCan server auth.
     pub api_key: Option<String>,
-    /// Shared username for the read-only tasks web UI.
-    pub webui_username: Option<String>,
-    /// Shared password for the read-only tasks web UI.
-    pub webui_password: Option<String>,
-    /// Web UI role of the shared account (`viewer`, `editor`, `admin`); `None` means viewer.
+    /// GitHub OAuth client identifier for the web UI.
+    pub webui_github_client_id: Option<String>,
+    /// GitHub OAuth client secret for the web UI.
+    pub webui_github_client_secret: Option<String>,
+    /// Comma-separated GitHub usernames allowed to sign in.
+    pub webui_github_allowed_logins: Option<String>,
+    /// Browser-facing origin used to construct the GitHub OAuth callback URL.
+    pub webui_public_url: Option<String>,
+    /// Role assigned to allowed GitHub accounts; `None` means viewer.
     pub webui_role: Option<String>,
     /// Allow web UI sign-in over plain HTTP: non-`Secure` cookie, UI warning banner.
     pub webui_allow_insecure_http: bool,
@@ -428,10 +432,18 @@ impl std::fmt::Debug for Settings {
             )
             .field("listen", &self.listen)
             .field("api_key", &self.api_key.as_ref().map(|_| "***"))
-            .field("webui_username", &self.webui_username)
+            .field("webui_github_client_id", &self.webui_github_client_id)
             .field(
-                "webui_password",
-                &self.webui_password.as_ref().map(|_| "***"),
+                "webui_github_client_secret",
+                &self.webui_github_client_secret.as_ref().map(|_| "***"),
+            )
+            .field(
+                "webui_github_allowed_logins",
+                &self.webui_github_allowed_logins,
+            )
+            .field(
+                "webui_public_url_configured",
+                &self.webui_public_url.is_some(),
             )
             .field("webui_role", &self.webui_role)
             .field("webui_allow_insecure_http", &self.webui_allow_insecure_http)
@@ -472,8 +484,10 @@ impl Default for Settings {
             ollama_api_key: None,
             listen: "127.0.0.1:8191".into(),
             api_key: None,
-            webui_username: None,
-            webui_password: None,
+            webui_github_client_id: None,
+            webui_github_client_secret: None,
+            webui_github_allowed_logins: None,
+            webui_public_url: None,
             webui_role: None,
             webui_allow_insecure_http: false,
             webui_session_idle_secs: 1800,
@@ -582,12 +596,10 @@ impl Settings {
         let api_key = std::env::var("MEMCAN_API_KEY")
             .ok()
             .filter(|s| !s.is_empty());
-        let webui_username = std::env::var("MEMCAN_WEBUI_USERNAME")
-            .ok()
-            .filter(|s| !s.is_empty());
-        let webui_password = std::env::var("MEMCAN_WEBUI_PASSWORD")
-            .ok()
-            .filter(|s| !s.is_empty());
+        let webui_github_client_id = env_non_blank("MEMCAN_WEBUI_GITHUB_CLIENT_ID");
+        let webui_github_client_secret = env_non_blank("MEMCAN_WEBUI_GITHUB_CLIENT_SECRET");
+        let webui_github_allowed_logins = env_non_blank("MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS");
+        let webui_public_url = env_non_blank("MEMCAN_WEBUI_PUBLIC_URL");
         let webui_role = env_non_blank("MEMCAN_WEBUI_ROLE");
         let webui_allow_insecure_http = env_or(
             "MEMCAN_WEBUI_ALLOW_INSECURE_HTTP",
@@ -638,8 +650,10 @@ impl Settings {
             ollama_api_key,
             listen,
             api_key,
-            webui_username,
-            webui_password,
+            webui_github_client_id,
+            webui_github_client_secret,
+            webui_github_allowed_logins,
+            webui_public_url,
             webui_role,
             webui_allow_insecure_http,
             webui_session_idle_secs,
@@ -1478,7 +1492,7 @@ mod tests {
     }
 
     /// Variables `Settings::load` reads that a test may change.
-    const ISOLATED_VARS: [&str; 20] = [
+    const ISOLATED_VARS: &[&str] = &[
         "LLM_PROVIDER",
         "LLM_MODEL",
         "LLM_API_KEY",
@@ -1492,8 +1506,10 @@ mod tests {
         "OPENROUTER_BASE_URL",
         "OLLAMA_HOST",
         "OLLAMA_API_KEY",
-        "MEMCAN_WEBUI_USERNAME",
-        "MEMCAN_WEBUI_PASSWORD",
+        "MEMCAN_WEBUI_GITHUB_CLIENT_ID",
+        "MEMCAN_WEBUI_GITHUB_CLIENT_SECRET",
+        "MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS",
+        "MEMCAN_WEBUI_PUBLIC_URL",
         "MEMCAN_WEBUI_ROLE",
         "MEMCAN_WEBUI_ALLOW_INSECURE_HTTP",
         "MEMCAN_WEBUI_SESSION_IDLE_SECS",
@@ -2845,40 +2861,42 @@ mod tests {
 
     #[test]
     #[serial]
-    fn test_webui_credentials_load_set_unset_and_empty_values() {
+    fn test_webui_oauth_settings_load_and_mask_the_client_secret() {
         let settings = load_with(&[
-            ("MEMCAN_WEBUI_USERNAME", Some("operator")),
-            ("MEMCAN_WEBUI_PASSWORD", Some("correct horse")),
+            ("MEMCAN_WEBUI_GITHUB_CLIENT_ID", Some("client-id")),
+            ("MEMCAN_WEBUI_GITHUB_CLIENT_SECRET", Some("never-print-me")),
+            (
+                "MEMCAN_WEBUI_GITHUB_ALLOWED_LOGINS",
+                Some("LkLiMek, mona-cat"),
+            ),
+            ("MEMCAN_WEBUI_PUBLIC_URL", Some("https://memcan.example")),
         ])
         .unwrap();
-        assert_eq!(settings.webui_username.as_deref(), Some("operator"));
-        assert_eq!(settings.webui_password.as_deref(), Some("correct horse"));
-
-        let settings = load_with(&[
-            ("MEMCAN_WEBUI_USERNAME", Some("")),
-            ("MEMCAN_WEBUI_PASSWORD", Some("still-set")),
-        ])
-        .unwrap();
-        assert!(settings.webui_username.is_none());
-        assert_eq!(settings.webui_password.as_deref(), Some("still-set"));
-
-        let settings = load_with(&[("MEMCAN_WEBUI_USERNAME", Some("operator"))]).unwrap();
-        assert_eq!(settings.webui_username.as_deref(), Some("operator"));
-        assert!(settings.webui_password.is_none());
-    }
-
-    #[test]
-    #[serial]
-    fn test_webui_password_is_masked_in_settings_debug() {
-        let settings = load_with(&[
-            ("MEMCAN_WEBUI_USERNAME", Some("operator")),
-            ("MEMCAN_WEBUI_PASSWORD", Some("never-print-me")),
-        ])
-        .unwrap();
-
+        assert_eq!(
+            settings.webui_github_client_id.as_deref(),
+            Some("client-id")
+        );
+        assert_eq!(
+            settings.webui_github_client_secret.as_deref(),
+            Some("never-print-me")
+        );
+        assert_eq!(
+            settings.webui_github_allowed_logins.as_deref(),
+            Some("LkLiMek, mona-cat")
+        );
+        assert_eq!(
+            settings.webui_public_url.as_deref(),
+            Some("https://memcan.example")
+        );
         let debug = format!("{settings:?}");
-        assert!(debug.contains("operator"));
+        assert!(debug.contains("client-id"));
         assert!(debug.contains("***"));
         assert!(!debug.contains("never-print-me"));
+
+        let settings = load_with(&[("MEMCAN_WEBUI_GITHUB_CLIENT_SECRET", Some(" "))]).unwrap();
+        assert!(settings.webui_github_client_id.is_none());
+        assert!(settings.webui_github_client_secret.is_none());
+        assert!(settings.webui_github_allowed_logins.is_none());
+        assert!(settings.webui_public_url.is_none());
     }
 }

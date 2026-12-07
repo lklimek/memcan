@@ -2604,8 +2604,10 @@ mod tests {
             config: memcan_core::config::Settings {
                 listen: "127.0.0.1:0".into(),
                 api_key: None,
-                webui_username: None,
-                webui_password: None,
+                webui_github_client_id: None,
+                webui_github_client_secret: None,
+                webui_github_allowed_logins: None,
+                webui_public_url: None,
                 lancedb_path: "/tmp/test".into(),
                 default_user_id: "global".into(),
                 tech_stack: String::new(),
@@ -3162,57 +3164,32 @@ mod tests {
         async fn webui_backend_dispatches_in_process_to_the_mcp_service() {
             let service = make_test_service();
             let settings = Settings {
-                webui_username: Some("viewer".into()),
-                webui_password: Some("secret".into()),
                 api_key: Some("master-key".into()),
-                ..Settings::default()
+                ..crate::ui::tests::credentials()
             };
-            let ui =
-                crate::ui::router(&settings, ui_mcp_dispatch(Arc::clone(&service.state))).unwrap();
-            let post = |body: Value, auth: Option<(&str, &str)>| {
-                let mut request = Request::builder()
+            let ui = crate::ui::tests::router_with_test_sessions(
+                &settings,
+                ui_mcp_dispatch(Arc::clone(&service.state)),
+            );
+            let signed = crate::ui::tests::sign_in(&ui).await;
+            let post = |body: Value| {
+                Request::builder()
                     .method(Method::POST)
-                    .uri(if auth.is_some() {
-                        "/ui/api/mcp"
-                    } else {
-                        "/ui/auth/login"
-                    })
+                    .uri("/ui/api/mcp")
                     .header("host", "localhost:8190")
                     .header("origin", "https://localhost:8190")
-                    .header("content-type", "application/json");
-                if let Some((cookie, csrf)) = auth {
-                    request = request
-                        .header("cookie", cookie)
-                        .header("x-csrf-token", csrf)
-                        .header("mcp-protocol-version", "2025-11-25");
-                }
-                request.body(Body::from(body.to_string())).unwrap()
+                    .header("content-type", "application/json")
+                    .header("cookie", &signed.cookie)
+                    .header("x-csrf-token", &signed.csrf)
+                    .header("mcp-protocol-version", "2025-11-25")
+                    .body(Body::from(body.to_string()))
+                    .unwrap()
             };
-            let login = ui
-                .clone()
-                .oneshot(post(
-                    json!({"username": "viewer", "password": "secret"}),
-                    None,
-                ))
-                .await
-                .unwrap();
-            let cookie = login.headers()["set-cookie"]
-                .to_str()
-                .unwrap()
-                .split(';')
-                .next()
-                .unwrap()
-                .to_string();
-            let csrf = json_response(login).await["csrfToken"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            let auth = Some((cookie.as_str(), csrf.as_str()));
 
             let init = json!({"jsonrpc": "2.0", "id": 1, "method": "initialize",
                 "params": {"protocolVersion": "2025-11-25", "capabilities": {},
                     "clientInfo": {"name": "memcan-webui", "version": "1"}}});
-            let response = ui.clone().oneshot(post(init, auth)).await.unwrap();
+            let response = ui.clone().oneshot(post(init)).await.unwrap();
             assert_eq!(
                 json_response(response).await["result"]["serverInfo"]["name"],
                 "memcan"
@@ -3221,7 +3198,6 @@ mod tests {
                 .clone()
                 .oneshot(post(
                     json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
-                    auth,
                 ))
                 .await
                 .unwrap();
@@ -3231,7 +3207,6 @@ mod tests {
                 .clone()
                 .oneshot(post(
                     json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
-                    auth,
                 ))
                 .await
                 .unwrap();
@@ -3259,7 +3234,6 @@ mod tests {
                     json!({"jsonrpc": "2.0", "id": 3, "method": "tools/call",
                         "params": {"name": "export_collection",
                             "arguments": {"collection": "todos", "filter": "project = 'memcan'"}}}),
-                    auth,
                 ))
                 .await
                 .unwrap();

@@ -13,9 +13,7 @@ const tabA = await context.newPage();
 const tabB = await context.newPage();
 
 const signIn = async (page) => {
-  await page.getByLabel('Username').fill('viewer');
-  await page.getByLabel('Password', { exact: true }).fill('test-pass');
-  await page.getByRole('button', { name: 'Sign in', exact: true }).click();
+  await page.getByRole('link', { name: 'Sign in with GitHub' }).click();
   await page.waitForURL(/\/ui\/tasks/);
 };
 
@@ -31,12 +29,25 @@ try {
   await signIn(tabA);
 
   // Tab B still holds the old CSRF token in memory.
+  const currentToken = await tabA.evaluate(async () => (await (await fetch('/ui/auth/session')).json()).csrfToken);
+  assert.ok(currentToken);
+  const outcome = Promise.race([
+    tabB.waitForResponse(async (response) => {
+      const request = response.request();
+      if (!response.url().endsWith('/ui/api/mcp') || !response.ok() || request.headers()['x-csrf-token'] !== currentToken) return false;
+      if (request.postDataJSON()?.method !== 'tools/call') return false;
+      return Boolean((await response.json()).result);
+    }).then(() => 'restored'),
+    tabB.waitForURL(/\/ui\/login\?returnTo=/).then(() => 'expired'),
+  ]);
   await tabB.getByRole('button', { name: 'Refresh' }).click();
-  await tabB.waitForTimeout(1500);
-  const text = await tabB.locator('main').innerText();
-  const url = tabB.url();
-  console.log(`tab B url: ${url}\ntab B main: ${text.replace(/\s+/g, ' ').slice(0, 400)}`);
-  assert.ok(!/network policy|IP allowlist|ask the operator/i.test(text), 'stale tab must not report a policy denial');
+  if (await outcome === 'restored') {
+    await tabB.getByText('scan complete').waitFor();
+    assert.equal(new URL(tabB.url()).pathname, '/ui/tasks');
+  } else {
+    await tabB.getByText(/^(Session expired|Your session changed in another tab)\. Sign in to continue\.$/).waitFor();
+    assert.equal(new URL(tabB.url()).searchParams.get('returnTo'), '/ui/tasks');
+  }
   console.log('PASS');
 } finally {
   await browser.close();
