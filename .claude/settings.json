@@ -8,7 +8,6 @@
     }
   },
   "enabledPlugins": {
-    "claudius@lklimek": true,
     "plugin-dev@claude-plugins-official": true
   }
 }
